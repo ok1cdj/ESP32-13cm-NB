@@ -5,7 +5,7 @@ English · [česky](README.cs.md)
 > **Status: v1 measured with small signal (VNA), power tests pending.** v1 was ordered from JLCPCB on 2026-10-21 and
 > measured on 2026-11-22, results below. The data here are **v2** (fixed ground pads of the SMA, see below), not
 > manufactured yet. Measurement plan and results: report, [section 4](docs/report.md#4-plán-měření-osazené-desky) (Czech),
-> plots in [`docs/mereni-v1.pdf`](docs/mereni-v1.pdf).
+> plots in [`docs/measurement-v1.pdf`](docs/measurement-v1.pdf) (Czech: [`docs/mereni-v1.pdf`](docs/mereni-v1.pdf)).
 
 Test board of a transmit/receive switch for the 13 cm band (2320–2345 MHz):
 - **HMC8038** (SPDT, 0.1–6 GHz), ports **ANT / TX / RX** on edge-mount SMA;
