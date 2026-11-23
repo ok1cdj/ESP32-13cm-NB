@@ -247,10 +247,11 @@ GPIO3, 4 a 10 jsou vyvedené na obou deskách.
 **Časy:**
 - Spínač: tON/tOFF 150 ns, ustálení RF 170 ns, RC v CTRL ≤ 0,2 µs, celkem < 0,5 µs.
 - **t1 (CTRL_TX → PA_REQ) = 100 µs.** To je rezerva > 100× a pro QSK je to zanedbatelné.
-- **t_pa (PA_REQ → start RF):** podle náběhu PA po klíčování, předběžně 1 ms. Změřit.
-- **t2 (PA_REQ = 0 → CTRL_TX = 0) = 1 ms** předběžně. Musí pokrýt zpoždění skutečného
-  zastavení RF v C3 (DMA/buffer periferie) a doběh PA. Změřit v kroku 4: detektor na ANT
-  proti CTRL_SW a zkrátit, až když RF v okamžiku přepnutí leží s rezervou pod 27 dBm.
+- **t_pa (PA_REQ → start RF) = 1 ms.** Pokryje náběh PA po klíčování.
+- **t2 (PA_REQ = 0 → CTRL_TX = 0) = 5 ms.** Musí pokrýt zpoždění skutečného
+  zastavení RF v C3 (DMA/buffer periferie) a doběh PA, aby se nepřepínalo pod výkonem (hot switching
+  max. 27 dBm). Obě hodnoty jsou nastavené s velkou rezervou místo měření (rozhodnutí 22. 11. 2026, 4.5).
+  Zkracovat je až při požadavku na rychlé QSK, pak t2 změřit podle 4.5 c).
 
 **Pseudokód:**
 ```c
@@ -280,7 +281,7 @@ void tr_tx_on(void) {
 void tr_tx_off(void) {           // a totéž jako tr_safe_off() při chybě
     rf_stop();                   // zastavit RF z C3 a počkat, až periferie opravdu skončí
     gpio_set_level(PA_REQ, 0);
-    delay_us(T2_US);             // 1 ms: doběh RF + PA
+    delay_us(T2_US);             // 5 ms: doběh RF + PA
     if (gpio_get_level(PA_EN_RB) != 0) fault(ERR_PA_EN_STUCK);  // hlásit, ale pokračovat
     gpio_set_level(CTRL_TX, 0);
     state = RX;
@@ -632,6 +633,22 @@ Vyhodnocení:
 - **Oprava pro další verzi:** při kapacitním launchi zvětšit výřez v L2 nebo odstup TOP země. Při induktivním je zmenšit. Šířku vedení neměnit (kap. 3).
 
 ### 4.5 Časování přepínání
+**Rozhodnutí 22. 11. 2026: body a)–c) se neměří.** Spínač podle datasheetu přepne do 0,5 µs
+(tON/tOFF 150 ns + RC v CTRL), firmware čeká t1 = 100 µs, tedy rezerva > 200×. Měření by nic nezměnilo.
+Riziko přepnutí pod výkonem (c) řeší konzervativní časy ve firmwaru: **T_PA_US = 1000, T2_US = 5000**
+(pro CW/SSB nepostřehnutelné). Body a)–c) níže zůstávají jako postup pro případ, že bude potřeba
+rychlé QSK a časy se budou zkracovat.
+
+**Místo toho: statická zkouška hradla AND** (multimetr, bez osciloskopu). Napájení 5 V, logická 1 = J4.1 (+5 V)
+přes 1 kΩ na vstup, logická 0 = vstup volný (pull-down). PA_EN měřit na J5.1, PA_KEY_N (J5.2) ohmmetrem proti GND.
+
+| CTRL_TX (J4.3) | PA_REQ (J4.4) | PA_EN (J5.1) | PA_KEY_N (J5.2) | LED |
+|---|---|---|---|---|
+| 0 | 0 | 0 V | rozepnuto | zelená |
+| 0 | **1** | **0 V** (pojistka) | rozepnuto | zelená |
+| 1 | 0 | 0 V | rozepnuto | červená |
+| 1 | 1 | ≈ 5 V, PA_EN_RB (J4.5) ≈ 3,2 V | sepnuto na GND | červená |
+
 **a) Logika (osciloskop, bez RF):** CTRL_TX (J4.3) proti CTRL_SW (pad C6) a PA_EN (J5.1).
 - CTRL_SW: RC 1 kΩ × ~150 pF, náběh 10–90 % asi 0,3 µs.
 - PA_EN za PA_REQ: < 50 ns.
@@ -671,24 +688,44 @@ Zapojení: PA → J2 (TX), J1 (ANT) → výkonový útlumový článek 30–40 d
 | PA_EN_RB proti stavu | FW čte GPIO4 v každém kroku | chyba ERR_INTERLOCK / ERR_PA_EN_STUCK se nevyhlásí v normálním provozu |
 
 ### 4.8 Kritéria pro „deska OK“ a návaznost
-- Všechny body 4.1 podle tabulky, 4.3 v mezích, 4.5 b) < 0,5 µs, 4.6 bez komprese a ohřevu, 4.7 bez selhání.
-- Nastavit ve FW změřené **T_PA_US a T2_US** (4.5 c) a rozhodnout o **D1** (4.6).
+- Všechny body 4.1 podle tabulky, 4.3 v mezích, zkouška hradla AND (4.5) podle tabulky, 4.6 bez komprese a ohřevu, 4.7 bez selhání.
+- Ve FW **T_PA_US = 1000 a T2_US = 5000** (4.5, bez měření), rozhodnout o **D1** (4.6).
 - Do verze 2 převzít: případnou změnu hodnoty DC bloků (4.3), úpravu výřezu nebo odstupu u SMA (4.4), Q1/Q2 → BSS138 (4.1).
 - Přímé napojení zemních padů J1–J3 a D1 na pour je už ve v2 (kap. 3, Verze 2). Případné další změny z měření patří do v3.
 
 ### 4.9 Záznam výsledků
 | bod | 2320 MHz | 2340 MHz | 2345 MHz | pozn. |
 |---|---|---|---|---|
-| RX: útlum ANT→RX [dB] | | | | |
-| RX: S11 ANT / S22 RX [dB] | | | | |
-| RX: izolace ANT→TX [dB] | | | | |
-| TX: útlum TX→ANT [dB] | | | | |
-| TX: S11 TX / S22 ANT [dB] | | | | |
-| TX: izolace ANT→RX, TX→RX [dB] | | | | |
-| TDR launch J1 / J2 / J3 [Ω] | | | | |
+| RX: útlum ANT→RX [dB] | −1,59 | −1,62 | −1,60 | OK v toleranci měření ± 0,2 dB; zpětně RX→ANT −1,73 |
+| RX: S11 ANT / S22 RX [dB] | −15,3 / −16,3 | −15,2 / −16,2 | −15,1 / −16,1 | OK |
+| RX: izolace ANT→TX [dB] | −68,6 | −68,7 | −68,8 | OK |
+| RX: zakončení TX portu, S11 J2 [dB] | −16,5 | −16,3 | −16,3 | OK |
+| TX: útlum TX→ANT [dB] | −1,59 | −1,62 | −1,60 | OK v toleranci měření ± 0,2 dB; zpětně ANT→TX −1,51 |
+| TX: S11 TX / S22 ANT [dB] | −17,2 / −15,8 | −17,1 / −15,7 | −17,0 / −15,7 | OK |
+| TX: izolace ANT→RX, TX→RX [dB] | −62,7 / −51,9 | −62,7 / −51,7 | −62,9 / −51,7 | OK; TX→RX ve stavu RX −51,9 |
+| TDR launch J1 / J2 / J3 [Ω] | – | – | – | min. 47,1 / 46,8 / 46,4; oblast C + U1 55–57 (v1, thermal relief) |
 | J1 před / po přemostění thermal relief: S11 [dB], izolace [dB] | | | | |
-| přepínání ON / OFF [µs] | | | | |
-| t_pa, t2 změřené → nastavené [µs] | | | | |
+| přepínání ON / OFF [µs] | – | – | – | neměřeno, datasheet < 0,5 µs (4.5) |
+| t_pa, t2 nastavené [µs] | – | – | – | 1000 / 5000 bez měření (4.5) |
+| zkouška hradla AND (4.5) | | | | |
 | útlum TX→ANT při 20/27/30/33 dBm [dB] | | | | |
 | únik do RX při 33 dBm [dBm] | | | | |
 | teplota U1 po 5 min při 33 dBm [°C] | | | | |
+
+**Měření malého signálu, deska v1 (22. 11. 2026).** LiteVNA 64, grafy, tabulky a ostatní pásma 6 m až 6 cm
+v [`mereni-v1.pdf`](mereni-v1.pdf). Kalibrace: mřížka 4–6000 MHz, 1500 bodů, OSL na spojce F-F
+na kabelu portu 1 (spojka odečtena jako 12,1 mm PTFE), kontrola THRU 0 ± 0,09 dB, LOAD ≤ −38 dB do 6 GHz.
+Starší úzkopásmové měření (16. 11., kalibrace 2,0–2,7 GHz) s novým souhlasí.
+
+- **Nedotažené SMA** přidávalo asi 0,2 dB útlumu v celém pásmu. Konektory dotahovat před každým měřením.
+- **Útlum 1,6 dB** v obou cestách (čip 0,8 dB typ. + 2× SMA, 2× 100 pF, vedení). V mezi 1,5 dB
+  v rámci nejistoty měření ± 0,2 dB (opakovatelnost SMA, kontrola THRU ± 0,09 dB), hodnoceno jako OK.
+- **Přizpůsobení** −15 až −17 dB, s kmitočtem se zhoršuje (2,0 GHz asi −19 dB, 2,7 GHz asi −13 dB), indukčně.
+  TDR to potvrzuje hrbem 55–57 Ω v oblasti C1–C3 a U1. Pro v2/v3 zkusit menší DC bloky (4.3).
+- **Izolace** nejhorší TX→RX −51,7 dB: při 33 dBm z PA dorazí na RX asi −19 dBm. Podklad pro rozhodnutí o D1 (4.6).
+- **TDR** (pásmo 6 GHz, rozlišení asi 8–10 mm): náběh SMA mírně kapacitní (46–47 Ω), J3 nejhlubší
+  kvůli prázdným padům D1. Deska v1 má na zemních padech SMA thermal relief. Samostatný skok
+  v TDR není vidět, splývá s náběhem; porovnání přinese až v2 (pady natvrdo na zem).
+  Nárůst Z za ~40 mm je DC rozpojení přes 100 pF, ne deska.
+- Na asi 4 GHz je v S21 izolací špička (−41 až −44 dB) i při rozpojeném portu, jde o artefakt VNA.
+

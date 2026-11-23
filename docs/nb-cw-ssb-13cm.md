@@ -323,7 +323,8 @@ vstup S3 během vysílání.
 
 Výpočet ochrany přijímače při PA 33 dBm:
 
-- HMC8038 (60 dB): na S3 přijde ~−27 dBm → bezpečné.
+- HMC8038: datasheet 60 dB → ~−27 dBm. **Změřeno na desce v1 (22. 11. 2026): izolace TX→RX 51,7 dB**
+  → na S3 přijde ~−19 dBm. O omezovači D1 rozhodnou výkonové zkoušky ([`hw/tr-switch`](../hw/tr-switch/README.cs.md)).
 - SKY13348 (27 dB): na S3 přijde ~+6 dBm → riziko poškození vstupu.
 
 Zásady zapojení:
@@ -350,7 +351,7 @@ Zásady zapojení:
     RF z C3 pouštět až po zapnutí PA a vypínat před přepnutím zpět.
   - Pozor na logické úrovně: 74LVC napájené 5 V nemusí spolehlivě brát 3,3 V vstupy
     (VIH ≈ 0,7·VCC) → hradlo napájet 3,3 V; ověřit prahy řídicího vstupu spínače při VDD 5 V.
-- Vložný útlum na RX straně (HMC8038 ~0,8 dB) se přičte k NF. **LNA za spínač** na RX stranu;
+- Vložný útlum na RX straně (HMC8038 ~0,8 dB, na desce v1 změřeno 1,6 dB včetně SMA a DC bloků) se přičte k NF. **LNA za spínač** na RX stranu;
   při dlouhém koaxu spínač + LNA přímo u antény.
 - Oddělovací kondenzátory na všech RF portech (podle datasheetu).
 - **Pojistka přijímače:** omezovač nebo PIN dioda před S3 pro případ chyby sekvencování.

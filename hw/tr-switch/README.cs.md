@@ -2,9 +2,9 @@
 
 [English](README.md) · česky
 
-> **Stav: navrženo, NEOVĚŘENO.** v1 objednaná u JLCPCB 21. 10. 2026 a osazená, ale zatím ani jednou nezměřená.
-> Data tady jsou **v2** (opravené zemní pady SMA, viz níže), ta se zatím nevyráběla. Plán měření: report,
-> [kap. 4](docs/report.md#4-plán-měření-osazené-desky). Kdo desku postaví a změří dřív, ať se ozve.
+> **Stav: v1 změřená malým signálem (VNA), výkonové zkoušky čekají.** v1 objednaná u JLCPCB 21. 10. 2026,
+> změřená 22. 11. 2026, výsledky níže. Data tady jsou **v2** (opravené zemní pady SMA, viz níže), ta se zatím nevyráběla.
+> Plán měření a výsledky: report, [kap. 4](docs/report.md#4-plán-měření-osazené-desky), grafy v [`docs/mereni-v1.pdf`](docs/mereni-v1.pdf).
 
 Testovací deska přepínače vysílání/příjem pro pásmo 13 cm (2320–2345 MHz):
 - **HMC8038** (SPDT, 0,1–6 GHz), porty **ANT / TX / RX** na SMA edge-mount;
@@ -25,6 +25,24 @@ výpočet 50Ω GCPW: [`calc/calc_gcpw.py`](calc/calc_gcpw.py) (numpy, běží as
 <img src="vyroba/TR-SWITCH-13CM-v2_3d_top.png" width="560" alt="Přepínač v2, 3D pohled z EasyEDA">
 
 Schéma: [`vyroba/TR-SWITCH-13CM_schema.png`](vyroba/TR-SWITCH-13CM_schema.png) (v1 i v2 mají stejné).
+
+## Změřeno (v1, malý signál)
+LiteVNA 64, 22. 11. 2026, nepoužitý port zakončený 50 Ω. Hodnoty na 2320 / 2340 / 2345 MHz se liší do 0,1 dB.
+
+| | stav RX | stav TX |
+|---|---|---|
+| vložný útlum | ANT→RX **1,6 dB** | TX→ANT **1,6 dB** |
+| útlum odrazu | ANT 15,2 dB, RX 16,2 dB | TX 17,1 dB, ANT 15,7 dB |
+| izolace | ANT→TX 68,7 dB | ANT→RX 62,7 dB, **TX→RX 51,7 dB** |
+| zakončený port TX | 16,3 dB | – |
+
+- Útlum 1,6 dB (čip 0,8 dB typ. + 2× SMA, 2× DC blok 100 pF, vedení), na mezi 1,5 dB v rámci nejistoty měření ±0,2 dB.
+- Přizpůsobení se s kmitočtem zhoršuje (asi 19 dB na 2,0 GHz, 13 dB na 2,7 GHz), indukčně. TDR ukazuje 55–57 Ω
+  v oblasti DC bloků a U1, náběh SMA je mírně kapacitní (46–47 Ω). V další verzi zkusit menší DC bloky (10–22 pF C0G).
+- Izolace TX→RX 51,7 dB: při 2 W (33 dBm) z PA dorazí na port RX asi **−19 dBm**. O osazení omezovače D1
+  rozhodnou výkonové zkoušky.
+- Časy přepínání se neměří (datasheet < 0,5 µs), firmware používá konzervativní T_PA_US = 1000 a T2_US = 5000.
+- Zatím neměřeno: statická zkouška hradla AND, výkonové zkoušky (20–33 dBm, únik do RX, teplota U1).
 
 ## Konektory
 | | piny |
