@@ -148,6 +148,85 @@ check(e3 < 0.05 * demod2.level, `2 kHz off: level ${(e3 / demod2.level).toExpone
   check(Math.abs(mx - 0.9) < 0.01, `two tones: peak envelope ${mx.toFixed(3)}`);
 }
 
+// TX compressor on a speech-like signal: harmonics of 120 Hz (a pulse train, as a voice), syllables at 4 Hz with pauses,
+// room noise at -60 dBFS; COMP 0 / 6 / 12 / 15 dB, the input from quiet to 10 dB too hot
+{
+  const fs = 50000, n = fs * 4, M = 1 << 14;
+  let seed = 1; const rnd = () => ((seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff - 0.5);
+  const speech = (a, voiced = true) => {
+    const x = new Float32Array(n);
+    for (let k = 0; k < n; k++) {
+      const t = k / fs, syl = Math.max(0, Math.sin(2 * Math.PI * 4 * t)) ** 2 * (t % 1 < 0.75 ? 1 : 0);
+      let v = 0;
+      if (voiced) for (let h = 1; h * 120 < 3000; h++) v += Math.cos(2 * Math.PI * 120 * h * t) / h ** 0.5;
+      x[k] = a * syl * v / 6 + 0.001 * rnd() * 3.46;           // the noise: uniform, RMS 0.001 = -60 dBFS
+    }
+    return x;
+  };
+  const run = (x, compDb) => {
+    const t = new TxChain(fs, { compDb }), parts = [];
+    for (let i = 0; i < x.length; i += 500) parts.push(t.process(x.subarray(i, i + 500)));
+    const out = new Float32Array(parts.reduce((s2, p) => s2 + p.length, 0)); let o2 = 0; for (const p of parts) { out.set(p, o2); o2 += p.length; }
+    return out;
+  };
+  const stats = (y) => {                                    // after the first second: peak, mean power of the syllables (dB)
+    let pk = 0, pw = 0, c = 0;
+    for (let k = 2 * fs; k < y.length; k += 2) { const p = y[k] ** 2 + y[k + 1] ** 2; pk = Math.max(pk, p); if (p > 1e-4) { pw += p; c++; } }
+    return { pk: Math.sqrt(pk), papr: 10 * Math.log10(pk / (pw / c)), avg: 10 * Math.log10(pw / c) };
+  };
+  const oob = (y) => {                                      // the worst bin outside 200 .. 2800 Hz against the strongest (averaged spectra)
+    const f = new Fft(M), acc = new Float64Array(M);
+    for (let s0 = fs; s0 + M <= y.length / 2; s0 += M / 2) {
+      const re = new Float64Array(M), im = new Float64Array(M);
+      for (let k = 0; k < M; k++) { const w = 0.5 - 0.5 * Math.cos(2 * Math.PI * k / (M - 1)); re[k] = y[2 * (s0 + k)] * w; im[k] = y[2 * (s0 + k) + 1] * w; }
+      f.run(re, im);
+      for (let k = 0; k < M; k++) acc[k] += re[k] ** 2 + im[k] ** 2;
+    }
+    let inb = 0, out = 0;
+    for (let k = 0; k < M; k++) {
+      const hz = (k < M / 2 ? k : k - M) * fs / M;
+      if (hz > 300 && hz < 2700) inb = Math.max(inb, acc[k]);
+      else if ((hz < 200 || hz > 2800) && Math.abs(hz) < 10000) out = Math.max(out, acc[k]);
+    }
+    return 10 * Math.log10(out / inb);
+  };
+  let worst = 0;
+  for (const a of [0.05, 0.3, 1, 3]) for (const c of [0, 15]) worst = Math.max(worst, stats(run(speech(a), c)).pk);
+  check(worst <= 0.9, `compressor: output peak ${worst.toFixed(3)} (at most 0.9) from quiet to 10 dB too hot, COMP 0 and 15`);
+  const s0 = stats(run(speech(0.3), 0)), s12 = stats(run(speech(0.3), 12));
+  check(s12.avg - s0.avg > 1.5, `compressor: synthetic voice (a pulse train, harder than speech) +${(s12.avg - s0.avg).toFixed(1)} dB at COMP 12`);
+  // a real voice (tmp/speech.wav: 16-bit PCM WAV, not in the repository): talk power over 20 ms frames within 20 dB of the loudest
+  const wavPath = new URL("../../tmp/speech.wav", import.meta.url).pathname;
+  let wav = null; try { wav = readFileSync(wavPath); } catch { console.log("SKIP compressor on a real voice: no tmp/speech.wav"); }
+  if (wav) {
+    const dv = new DataView(wav.buffer, wav.byteOffset, wav.byteLength);
+    let p = 12, rate = 0, ch = 1, data = null;
+    while (p + 8 <= wav.length) {
+      const id = String.fromCharCode(...wav.subarray(p, p + 4)), len = dv.getUint32(p + 4, true);
+      if (id === "fmt ") { ch = dv.getUint16(p + 10, true); rate = dv.getUint32(p + 12, true); }
+      if (id === "data") { data = [p + 8, Math.min(len, wav.length - p - 8)]; break; }
+      p += 8 + len + (len & 1);
+    }
+    const nIn = data[1] / 2 / ch, nOut = Math.floor(nIn * fs / rate), v = new Float32Array(nOut);
+    for (let k = 0; k < nOut; k++) {                        // linear resampling to 50 kHz, the first channel
+      const q = k * rate / fs, i = Math.floor(q), f = q - i, a0 = dv.getInt16(data[0] + 2 * ch * i, true), a1 = i + 1 < nIn ? dv.getInt16(data[0] + 2 * ch * (i + 1), true) : a0;
+      v[k] = (a0 + (a1 - a0) * f) / 32768;
+    }
+    const talk = (y) => {
+      const fr = 1000, pw = []; let pk = 0;
+      for (let k = 0; k + fr <= y.length / 2; k += fr) { let s2 = 0; for (let j = k; j < k + fr; j++) { const q = y[2 * j] ** 2 + y[2 * j + 1] ** 2; s2 += q; pk = Math.max(pk, q); } pw.push(s2 / fr); }
+      const mx = Math.max(...pw), act = pw.filter((q) => q > mx / 100);
+      return { pk: Math.sqrt(pk), avg: 10 * Math.log10(act.reduce((a, b) => a + b, 0) / act.length) };
+    };
+    const r0 = talk(run(v, 0)), r6 = talk(run(v, 6)), r12 = talk(run(v, 12));
+    check(r12.avg - r0.avg > 5 && Math.max(r0.pk, r6.pk, r12.pk) <= 0.9, `compressor on a real voice (${(nIn / rate).toFixed(0)} s): talk power +${(r6.avg - r0.avg).toFixed(1)} / +${(r12.avg - r0.avg).toFixed(1)} dB at COMP 6 / 12, peak ${Math.max(r0.pk, r6.pk, r12.pk).toFixed(3)}`);
+  }
+  const o = oob(run(speech(0.3), 12));
+  check(o < -40, `compressor: outside 200 .. 2800 Hz at COMP 12 ${o.toFixed(1)} dB`);
+  const noise = stats(run(speech(0, false), 12));
+  check(noise.pk < 0.01, `compressor: room noise alone (-60 dBFS) comes out at a peak of ${(20 * Math.log10(noise.pk)).toFixed(1)} dBFS (gate)`);
+}
+
 { // locators, distance and bearing (beacon presets)
   const [la, lo] = locToLatLon("JO70UP");
   check(Math.abs(la - 50.6458) < 1e-3 && Math.abs(lo - 15.7083) < 1e-3, `JO70UP centre ${la.toFixed(4)} ${lo.toFixed(4)}`);

@@ -44,7 +44,7 @@
   button.on { border-color: var(--acc); color: var(--acc); }
   button.hint { border-color: var(--acc); background: #4a3200; animation: hint 1.2s ease-in-out infinite alternate; }
   @keyframes hint { to { background: #2a2e33; } }
-  #log .hint { color: var(--acc); }
+  #log .hint, .stat.hint { color: var(--acc); }
   input.bad { border-color: var(--err); }
   button:disabled { opacity: .45; cursor: default; }
   .stat { font: 12px ui-monospace, monospace; color: var(--dim); overflow-wrap: anywhere; }
@@ -89,6 +89,8 @@
     <button id="autoconn" title="Find the S3 and the C3 among the ports this page may use (asks for a port only when one is still missing)">Auto connect</button>
     <button id="s3conn">Connect S3</button>
     <span class="stat" id="s3info">not connected</span>
+    <label id="gpsl" style="display:none" title="GPS 1 PPS on the S3 (ESP-SDR fork, branch nb-gps): the S3 measures the shared TCXO against the PPS; the page shows true frequencies and gives the S3 and the C3 corrected ones"><input type="checkbox" id="gpscorr" checked> GPS</label>
+    <span class="stat" id="gpsinfo"></span>
     <label>preset <select id="preset">
       <option value="">—</option>
       <option value="2320.050,2320.050,256">C3 test beacon 2320.050</option>
@@ -150,6 +152,8 @@
     <label id="txtl">tone <input type="number" id="txt1" class="w5" value="1000"> <input type="number" id="txt2" class="w5" value="1900"> Hz</label>
     <label id="txfl"><input type="file" id="txfile" accept="audio/*"></label>
     <label id="txgl">mic gain <input type="number" id="txgain" class="w5" value="0"> dB</label>
+    <label id="txcl" title="Speech processor: the envelope (RF) clipper drive, 0 = off. 6 dB light, 12 dB heavy (about +7.5 dB talk power at the same peak)">COMP <input type="number" id="txcomp" class="w5" min="0" max="15" step="1" value="0"> dB</label>
+    <label id="txil" title="Microphone level before the processing (after mic gain), -60 .. 0 dBFS">in <div class="meter"><div id="txin"></div></div></label>
     <button id="ptt" disabled title="Transmit while held, or while the Tab key is held (C3: USB at F, AMP; into a dummy load or an attenuator only)">PTT (hold / Tab)</button>
     <button id="txbtn" disabled>TX on</button>
     <label>out <div class="meter"><div id="txmeter"></div></div></label>

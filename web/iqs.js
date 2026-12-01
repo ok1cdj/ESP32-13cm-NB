@@ -127,6 +127,15 @@ export class S3Radio {
     this.waiters = [];
     this.parser = new IqsParser((l) => this._line(l), onSamples);
     this.streaming = false;
+    this.onPps = null;                                     // GPS 1 PPS lines in the stream (ESP-SDR fork, branch nb-gps)
+    this.q = Promise.resolve();
+  }
+
+  /** Runs fn after the command (or start / stop) before it has its reply: a reply never goes to the wrong waiter. */
+  _excl(fn) {
+    const r = this.q.then(fn, fn);
+    this.q = r.catch(() => {});
+    return r;
   }
 
   async open(port) {
@@ -171,6 +180,8 @@ export class S3Radio {
   }
 
   _line(l) {
+    const pps = /^PPS (\d+) (-?\d+) (\d+)$/.exec(l);        // in the stream after each PPS edge: valid edges, ppb, seconds averaged
+    if (pps) { this.onPps?.({ valid: Number(pps[1]), ppb: Number(pps[2]), n: Number(pps[3]) }); return; }
     this.onLog(l);
     const w = this.waiters.findIndex((x) => x.match(l));
     if (w >= 0) this.waiters.splice(w, 1)[0].resolve(l);
@@ -192,7 +203,9 @@ export class S3Radio {
   }
 
   /** A command; resolves with its reply line (OK / value), rejects on ERR. */
-  async cmd(c, match = (l) => !l.startsWith("I (") && !l.startsWith("IQS")) {
+  cmd(c, match) { return this._excl(() => this._cmd(c, match)); }
+
+  async _cmd(c, match = (l) => !l.startsWith("I (") && !l.startsWith("IQS")) {
     const p = this._wait(match);
     await this.send(c);
     const r = await p;
@@ -200,11 +213,13 @@ export class S3Radio {
     return r;
   }
 
-  async start(centerHz, decim = 256, bits = 16, gain = null) {
+  start(centerHz, decim = 256, bits = 16, gain = null) { return this._excl(() => this._start(centerHz, decim, bits, gain)); }
+
+  async _start(centerHz, decim, bits, gain) {
     const t = tuning(centerHz);
-    await this.cmd(`FOFS ${t.fofsKhz}`);
-    await this.cmd(`FREQ ${t.mhz}`);
-    await this.cmd(gain === null ? "GAIN HARDWARE" : `GAIN MANUAL ${gain}`);
+    await this._cmd(`FOFS ${t.fofsKhz}`);
+    await this._cmd(`FREQ ${t.mhz}`);
+    await this._cmd(gain === null ? "GAIN HARDWARE" : `GAIN MANUAL ${gain}`);
     this.parser.reset();
     const p = this._wait((l) => l.startsWith("IQS ") || l.startsWith("ERR"));
     await this.send(`IQS 0 ${decim} ${bits} 6 0 2`);
@@ -225,7 +240,9 @@ export class S3Radio {
     return t.centerHz;
   }
 
-  async stop() {
+  stop() { return this._excl(() => this._stop()); }
+
+  async _stop() {
     const p = this._wait((l) => l.startsWith("IQSEND"), 4000);
     await this.send("");                                   // any byte ends the stream
     this.streaming = false;

@@ -21,9 +21,16 @@ async function pickPort(which) {
   return navigator.serial.requestPort({ filters: [ESPRESSIF] });
 }
 
+const store = {
+  get: (k) => { try { return localStorage.getItem(k) ?? ""; } catch (e) { return ""; } },
+  set: (k, v) => { try { localStorage.setItem(k, v); } catch (e) { /* private window: not kept */ } },
+};
+
 const st = {
   s3: null, c3: null,
-  fs: 0, centerHz: 0,                       // of the running stream
+  fs: 0, centerHz: 0,                       // of the running stream (true, with the GPS correction)
+  centerNom: 0,                             // the same on the TCXO's scale (0: no correction follows: DC calibration, demo)
+  pps: null, ppsGood: null, gps: null,      // the last GPS 1 PPS measurement, the last one over GPS_MIN_N s, the fix
   listenHz: 2320.05e6,
   spec: null, demod: null,
   audio: null, node: null,
@@ -42,7 +49,8 @@ function log(msg, cls = "") {
 /* ------------------------------------------------------------ S3 */
 
 function disconnectedS3() {
-  st.s3 = null;
+  st.s3 = null; st.pps = null; st.ppsGood = null; st.gps = null; st.centerNom = 0;
+  $("gpsl").style.display = "none"; $("gpsinfo").textContent = "";
   $("s3conn").textContent = "Connect S3"; $("s3info").textContent = "not connected"; $("s3info").className = "stat";
   $("start").disabled = true; streamUi(false);
 }
@@ -50,7 +58,8 @@ function disconnectedS3() {
 /** Opens the S3 on port and checks INFO; throws (with the port closed again) when it is something else. */
 async function connectS3(port) {
   if (st.c3 && port === st.c3.port) throw new Error("this port is the C3's: pick the other one");
-  const r = new S3Radio(onSamples, (l) => { if (!l.startsWith("I (")) log("S3: " + l); });
+  const r = new S3Radio(onSamples, (l) => { if (!/^(I \(|PPS |GPS )/.test(l)) log("S3: " + l); });
+  r.onPps = (p) => ppsUpdate(p);
   try {
     await r.open(port);
     let info = "";
@@ -103,6 +112,68 @@ async function applyCenter() {
 $("center").onchange = applyCenter;
 $("rate").onchange = () => { if (st.s3?.streaming && !st.calRunning) startStream(); };
 
+/* GPS 1 PPS on the S3 (ESP-SDR fork, branch nb-gps), optional: the S3 counts its clock, the shared TCXO, between PPS edges;
+ * ppb > 0: the TCXO runs fast, every frequency is ppb higher than set. With the GPS switch on and a measurement over at least
+ * GPS_MIN_N seconds, the page shows true frequencies (centre, scale, listen, the C3's F) and gives the S3 and the C3 nominal
+ * ones (true / k). When the PPS stops, the last good measurement holds (the TCXO hardly drifts); switched off, without a
+ * module or with older firmware, k = 1 and nothing changes. The DC calibration works on nominal frequencies only. While the
+ * stream runs the S3 sends a PPS line after each edge; while it is stopped the page asks (PPS?, GPS?). */
+const GPS_MIN_N = 4;                                         // seconds averaged before the correction is used
+function gpsK() { return $("gpscorr").checked && st.ppsGood ? 1 + st.ppsGood.ppb * 1e-9 : 1; }
+/** The running stream's centre follows the correction (a new measurement, the switch). */
+function gpsFollow() {
+  if (st.centerNom && !st.calRunning) {
+    const c = st.centerNom * gpsK();
+    if (Math.abs(c - st.centerHz) > 0.2) { st.centerHz = c; setListen(st.listenHz); }
+  }
+  gpsUi(); applyHint();
+}
+function ppsUpdate(p) {
+  st.pps = { ...p, at: performance.now() };
+  if (p.n >= GPS_MIN_N) st.ppsGood = st.pps;
+  gpsFollow();
+}
+function gpsUi() {
+  const p = st.pps, g = st.gps, good = st.ppsGood, k = gpsK(), parts = [];
+  const live = p && performance.now() - p.at < 5000;
+  if (!live && !good && !g?.nmea) { $("gpsinfo").textContent = "no GPS module"; $("gpsinfo").className = "stat"; return; }
+  if (g?.nmea) parts.push(g.fix ? `fix, ${g.sats} sats` : "no fix");
+  if (!live) parts.push(good ? `no PPS: holding the last (${Math.round((performance.now() - good.at) / 1000)} s ago)` : "no PPS");
+  else if (p.n < GPS_MIN_N) parts.push(`PPS ${p.n} s`);
+  if (good) parts.push(`TCXO ${good.ppb >= 0 ? "+" : ""}${(good.ppb / 1000).toFixed(3)} ppm (${good.ppb >= 0 ? "+" : ""}${(good.ppb * 2.32).toFixed(0)} Hz at 2320 MHz)`);
+  parts.push(k !== 1 ? "corrected" : $("gpscorr").checked ? "not corrected yet" : "correction off");
+  $("gpsinfo").textContent = parts.join(", ");
+  $("gpsinfo").className = "stat" + (k !== 1 ? (live ? " ok" : " hint") : "");
+}
+setInterval(() => { if (st.s3 && $("gpsl").style.display !== "none") gpsUi(); }, 1000);   // ages and holdover
+$("gpscorr").checked = store.get("nb.gpscorr") !== "0";
+$("gpscorr").onchange = () => { store.set("nb.gpscorr", $("gpscorr").checked ? "1" : "0"); gpsFollow(); };
+/** "PPS edges valid age_ms last ppb1 ppb4 ppb16 ppb avg" and "GPS A|V hhmmss sats q lat N|S lon E|W" while no stream runs. */
+async function gpsPoll() {
+  const s3 = st.s3;
+  if (!s3 || s3.streaming || s3.noGps || st.calRunning) return;
+  try {
+    const p = (await s3.cmd("PPS?", (l) => /^(PPS |ERR)/.test(l))).split(" ").map(Number);
+    if (st.s3 !== s3 || s3.streaming) return;
+    $("gpsl").style.display = "";
+    if (p[3] >= 0 && p[3] < 3000) ppsUpdate({ valid: p[2], ppb: p[8], n: Math.min(p[2], p[9]) });
+    const g = (await s3.cmd("GPS?", (l) => /^(GPS |ERR)/.test(l))).split(" ");
+    const dm = (v, d) => (v === "-" ? null : Number(v.slice(0, d)) + Number(v.slice(d)) / 60);
+    st.gps = { nmea: g[1] !== "-", fix: g[1] === "A", sats: Number(g[3]) || 0, lat: dm(g[5] || "-", 2), lon: dm(g[7] || "-", 3) };
+    if (st.gps.lat !== null && g[6] === "S") st.gps.lat = -st.gps.lat;
+    if (st.gps.lon !== null && g[8] === "W") st.gps.lon = -st.gps.lon;
+    if (st.gps.fix && st.gps.lat !== null && st.gps.lon !== null && !$("loc").value.trim()) {   // an empty locator from the fix
+      $("loc").value = latLonToLoc(st.gps.lat, st.gps.lon);
+      $("loc").dispatchEvent(new Event("change"));
+      log(`locator ${$("loc").value} from the GPS on the S3`, "ok");
+    }
+    gpsUi();
+  } catch (e) {
+    s3.noGps = true;                                         // firmware without GPS (ERR, or no answer): ask no more
+  }
+}
+setInterval(gpsPoll, 3000);
+
 // One button: Start while stopped, Stop while the stream runs. Restarts from elsewhere (gain, rate, centre, preset,
 // calibration) call startStream() and leave the button to follow the stream.
 function streamUi(on) {
@@ -128,13 +199,14 @@ async function startStream() {
   const gain = $("gainmode").value === "man" ? Number($("gain").value) : null;
   try {
     if (st.s3.streaming) await st.s3.stop();
-    const r = await st.s3.start(Number($("center").value) * 1e6, decim, bits, gain);
-    st.fs = r.fs; st.centerHz = r.centerHz; st.rateKey = $("rate").value; st.s3.retunes = 0;
+    const k = gpsK();
+    const r = await st.s3.start(Number($("center").value) * 1e6 / k, decim, bits, gain);
+    st.fs = r.fs; st.centerNom = r.centerHz; st.centerHz = r.centerHz * k; st.rateKey = $("rate").value; st.s3.retunes = 0;
     st.spec = new Spectrum(FFT_N, Math.max(1, Math.round(st.fs / FFT_N / 15)), bits === 16 ? 32768 : 128, drawSpectrum);
     st.demod = newDemod();
     setListen(st.listenHz);
     st.t0 = performance.now(); st.samples = 0;
-    log(`stream ${(st.fs / 1e3).toFixed(3)} kS/s, ${bits} bit, centre ${(st.centerHz / 1e6).toFixed(6)} MHz (PLL)`, "ok");
+    log(`stream ${(st.fs / 1e3).toFixed(3)} kS/s, ${bits} bit, centre ${(st.centerHz / 1e6).toFixed(6)} MHz (PLL${k !== 1 ? ", GPS corrected" : ""})`, "ok");
   } catch (e) { log("start: " + e.message, "err"); }
   streamUi(!!st.s3?.streaming);
 }
@@ -419,10 +491,6 @@ $("preset").onchange = async () => {
 const CALL_RE = /^(?=.*\d)[A-Z0-9]{1,4}(\/?[A-Z0-9]{1,8})*$/;
 const LOC_RE = /^[A-R]{2}\d{2}([A-X]{2}(\d{2})?)?$/;
 const MORSE_RE = /^[A-Z0-9/?.,=+\- ]*$/;
-const store = {
-  get: (k) => { try { return localStorage.getItem(k) ?? ""; } catch (e) { return ""; } },
-  set: (k, v) => { try { localStorage.setItem(k, v); } catch (e) { /* private window: not kept */ } },
-};
 function station() {
   const call = $("call").value.trim().toUpperCase(), loc = $("loc").value.trim().toUpperCase();
   return { call: CALL_RE.test(call) ? call : "", loc: LOC_RE.test(loc) ? loc : "", callText: call, locText: loc };
@@ -629,15 +697,17 @@ function parseCwLine(l) {
   const m = /\bF ([\d.]+) .*\bAMP (\d+) WPM (\d+)\b.*\bTEXT (.*)$/.exec(l);
   return m ? { fkhz: Number(m[1]), amp: Number(m[2]), wpm: Number(m[3]), text: m[4].trim() } : null;
 }
+/** The C3 row's F (true MHz) on the TCXO's scale, for CW SET F. */
+const c3Fnom = () => (Number($("c3f").value) / gpsK()).toFixed(6);
 function c3pending() {
   const cfg = st.c3?.cfg, text = $("c3text").value.trim().toUpperCase();
-  const amp = Math.round(Number($("c3amp").value)), fkhz = Number($("c3f").value) * 1e3;
+  const amp = Math.round(Number($("c3amp").value)), fkhz = Number(c3Fnom()) * 1e3;
   const cmds = [];
   if (text && text !== cfg?.text) cmds.push(`CW SET TEXT ${text}`);
   if (amp !== cfg?.amp) cmds.push(`CW SET AMP ${amp}`);
   const wpm = Math.round(Number($("c3wpm").value));
   if (wpm !== cfg?.wpm) cmds.push(`CW SET WPM ${wpm}`);
-  if (!cfg || Math.abs(fkhz - cfg.fkhz) > 0.0005) cmds.push(`CW SET F ${Number($("c3f").value).toFixed(6)}`);
+  if (!cfg || Math.abs(fkhz - cfg.fkhz) > (gpsK() !== 1 ? 0.002 : 0.0005)) cmds.push(`CW SET F ${c3Fnom()}`);   // GPS: the ppb wander a little
   return cmds;
 }
 function applyHint() { $("c3set").classList.toggle("hint", !!st.c3 && c3pending().length > 0); }
@@ -764,7 +834,7 @@ $("dccal").onclick = async () => {
     // the S3 at the LO, manual gain (the AGC would move between the points)
     if (st.s3.streaming) await st.s3.stop();
     const r = await st.s3.start(loKhz * 1e3, 256, 16, 50);
-    st.fs = r.fs; st.centerHz = r.centerHz;
+    st.fs = r.fs; st.centerHz = r.centerHz; st.centerNom = 0;     // the C3's and the S3's nominal frequencies: no GPS correction
     st.spec = new Spectrum(FFT_N, Math.max(1, Math.round(st.fs / FFT_N / 15)), 32768, drawSpectrum);
     st.demod = newDemod();
     setListen(loHz);
@@ -806,7 +876,7 @@ $("dccal").onclick = async () => {
 
 /* ------------------------------------------------------------ USB transmit through the C3 (SSB ON)
  * The page makes the analytic USB signal at the C3's rate (50 kS/s): the microphone or an audio file through TxChain (band pass
- * 300-2700 Hz, AGC), or test tones directly; the int16 I, Q pairs go to the C3 after its OK line. The C3's fill reports pace the
+ * 300-2700 Hz, leveler with a noise gate, COMP: envelope clipper, limiter), or test tones directly; the int16 I, Q pairs go to the C3 after its OK line. The C3's fill reports pace the
  * stream of files and tones: topped up to about TX_FILL pairs. The microphone runs in real time and its chunks go out as
  * they come; the pairs still queued for the C3 are counted by the page's clock (the fill reports come late), silence is
  * added only when that queue has run dry and a chunk is dropped when it holds more than MIC_MAX (latency). Stopping the stream is the PTT: the C3 goes off 0.5 s later by itself.
@@ -826,11 +896,14 @@ function showTxUi() {
   $("txtl").style.display = s === "tone" || s === "two" ? "" : "none";
   $("txt2").style.display = s === "two" ? "" : "none";
   $("txfl").style.display = s === "file" ? "" : "none";
-  $("txgl").style.display = s === "mic" || s === "file" ? "" : "none";
+  for (const id of ["txgl", "txcl", "txil"]) $(id).style.display = s === "mic" || s === "file" ? "" : "none";
 }
 $("txsrc").onchange = showTxUi;
 showTxUi();
 $("txgain").onchange = () => st.tx?.chain?.setGainDb(Number($("txgain").value));
+const compDb = () => Math.max(0, Math.min(15, Number($("txcomp").value) || 0));
+$("txcomp").value = store.get("txcomp") || "0";
+$("txcomp").onchange = () => { $("txcomp").value = compDb(); store.set("txcomp", String(compDb())); st.tx?.chain?.setCompDb(compDb()); };
 
 function sendPairs(tx, iq) {                                 // Float32 interleaved I, Q in -1..1 -> int16 LE to the C3
   if (!tx.running || !st.c3) return;
@@ -864,7 +937,7 @@ async function startTx() {
     if (src === "tone" || src === "two") {
       tones = new TestTones(FS, src === "tone" ? [Number($("txt1").value)] : [Number($("txt1").value), Number($("txt2").value)]);
     } else {
-      tx.chain = new TxChain(FS, { gainDb: Number($("txgain").value) });
+      tx.chain = new TxChain(FS, { gainDb: Number($("txgain").value), compDb: compDb() });
       tx.ctx = new AudioContext({ sampleRate: FS });
       if (src === "mic") {
         tx.stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
@@ -897,7 +970,7 @@ async function startTx() {
     }
     if (released()) { tx.ctx?.close().catch(() => {}); return; }
     await c3send(`CW SET AMP ${Math.round(Number($("c3amp").value))}`); await new Promise((r) => setTimeout(r, 250));
-    await c3send(`CW SET F ${Number($("c3f").value).toFixed(6)}`); await new Promise((r) => setTimeout(r, 250));
+    await c3send(`CW SET F ${c3Fnom()}`); await new Promise((r) => setTimeout(r, 250));
     if (released()) return;
     st.c3.lines.length = 0; st.c3.fill = 0; st.c3.under = 0;
     st.c3.ssbBusy = true;
@@ -923,10 +996,13 @@ async function startTx() {
     }
     if (released()) { clearInterval(tx.pump); return; }
     tx.status = setInterval(() => {
+      const cs = tx.chain?.takeStats();
       $("txinfo").textContent = `${src}, ${(tx.sent / fs).toFixed(1)} s sent, queued ${(queued(tx) / fs * 1e3).toFixed(0)} ms, ` +
         `C3 ring ${st.c3?.fill ?? "-"} pairs, underruns ${st.c3?.under ?? "-"}` +
-        (src === "mic" ? `, gaps ${tx.gaps || 0}, drops ${tx.drops || 0}, longest wait ${(tx.maxGap || 0).toFixed(0)} ms` : "");
+        (src === "mic" ? `, gaps ${tx.gaps || 0}, drops ${tx.drops || 0}, longest wait ${(tx.maxGap || 0).toFixed(0)} ms` : "") +
+        (cs ? `, level ${cs.levelDb >= 0 ? "+" : ""}${cs.levelDb.toFixed(0)} dB, limiter ${cs.grDb.toFixed(1)} dB` : "");
       $("txmeter").style.width = `${Math.min(100, tx.peak * 100)}%`;
+      if (cs) $("txin").style.width = `${Math.max(0, Math.min(100, (cs.inDb + 60) / 60 * 100))}%`;
     }, 200);
     log(`TX on: ${ok.slice(0, 90)}`, "ok");
   } catch (e) {
@@ -947,7 +1023,7 @@ function stopTx() {
   st.tx = null;
   rxAgcRestore();
   $("txbtn").textContent = "TX on"; $("txbtn").classList.remove("on"); $("ptt").classList.remove("on");
-  $("txmeter").style.width = "0%";
+  $("txmeter").style.width = "0%"; $("txin").style.width = "0%";
   log("TX off (the C3 stops 0.5 s after the last data)");
 }
 

@@ -238,57 +238,125 @@ class Interpolator {
   }
 }
 
+/** Complex band pass lo .. hi at fs: a shift by -fc, a low pass of +-(hi - lo) / 2, a shift back; history kept across calls. */
+class BandPass {
+  constructor(fs, lo, hi) {
+    this.w = 2 * Math.PI * (lo + hi) / 2 / fs;
+    this.lp = new Decimator(lowpass(2 * Math.round(3.3 * fs / 150 / 2) + 1, (hi - lo) / 2, fs), 1);
+    this.ph1 = 0; this.ph2 = 0;
+  }
+
+  /** re, im: Float64Arrays (overwritten with the result). */
+  run(re, im) {
+    const m = re.length, w = this.w;
+    for (let k = 0; k < m; k++) {
+      const c = Math.cos(this.ph1), s = Math.sin(this.ph1), r = re[k];
+      re[k] = r * c + im[k] * s; im[k] = im[k] * c - r * s;
+      this.ph1 += w;
+    }
+    this.ph1 %= 2 * Math.PI;
+    const [r2, i2] = this.lp.run(re, im);
+    for (let k = 0; k < m; k++) {
+      const c = Math.cos(this.ph2), s = Math.sin(this.ph2);
+      re[k] = r2[k] * c - i2[k] * s; im[k] = r2[k] * s + i2[k] * c;
+      this.ph2 += w;
+    }
+    this.ph2 %= 2 * Math.PI;
+  }
+}
+
 /**
  * USB transmit chain: real audio at fs (50 kHz, the C3's SSB rate) -> analytic USB signal at fs, interleaved I, Q in -1 .. 1.
- * Decimation by 5 to 10 kHz (3.5 kHz low pass), a complex band pass lo .. hi (shift by -fc, low pass, shift back: only the
- * positive frequencies remain, which is the USB analytic signal), an AGC on the magnitude (instant attack, release about 0.3 s:
- * it brings the peak to `peak`, raising by at most maxGainDb so that the noise of the pauses stays down), interpolation by 5 back
- * to fs (3 kHz low pass). gainDb: before the AGC; maxGainDb 0 makes it a plain limiter.
+ * At 10 kHz (decimation by 5, 3.5 kHz low pass):
+ *   band pass lo .. hi      complex: only the positive frequencies remain, which is the USB analytic signal
+ *   leveler                 on the peak magnitude: instant attack (a voice is a train of narrow pulses), hold 0.2 s, release 1 s;
+ *                           brings the speech to `peak`, raising by at
+ *                           most maxGainDb, and below gateDb (dBFS after gainDb) it lowers the gain instead (1:3 expander), so
+ *                           that the noise of the pauses stays down
+ *   envelope clipper        compDb > 0: the leveled signal compDb hotter, its magnitude cut at `peak` with the phase kept, then
+ *                           the band pass again for what the clipping spread outside lo .. hi; twice (the second clip takes most of
+ *                           the overshoot the first band pass brings back). More average power and less distortion than clipping
+ *                           the audio: on speech COMP 12 gives about +7.5 dB talk power at the same peak (PAPR 13.7 -> 6.1 dB).
+ *                           The band passes run without the clipper too: the delay stays the same.
+ *   limiter                 look-ahead 3 ms, release 50 ms: the peaks the band pass brings back, never above `peak`
+ * then interpolation by 5 back to fs (3 kHz low pass). takeStats(): since its last call, the input peak (dBFS after gainDb),
+ * the leveler's gain and the limiter's largest gain reduction, in dB.
  */
 export class TxChain {
-  constructor(fs = 50000, { lo = 300, hi = 2700, peak = 0.9, gainDb = 0, maxGainDb = 20 } = {}) {
+  constructor(fs = 50000, { lo = 300, hi = 2700, peak = 0.88, gainDb = 0, maxGainDb = 20, gateDb = -50, compDb = 0 } = {}) {
     this.fs = fs; this.M = 5; this.fs2 = fs / this.M;
-    this.lo = lo; this.hi = hi; this.peak = peak; this.gain = 10 ** (gainDb / 20); this.maxGain = 10 ** (maxGainDb / 20);
+    const f2 = this.fs2;
+    this.peak = peak; this.gain = 10 ** (gainDb / 20); this.maxGain = 10 ** (maxGainDb / 20); this.gate = 10 ** (gateDb / 20);
+    this.setCompDb(compDb);
     this.dec = new Decimator(lowpass(2 * Math.round(3.3 * fs / 1500 / 2) + 1, 3500, fs), this.M);
-    this.fc = (lo + hi) / 2;
-    this.bp = new Decimator(lowpass(2 * Math.round(3.3 * this.fs2 / 150 / 2) + 1, (hi - lo) / 2, this.fs2), 1);
+    this.bp = new BandPass(f2, lo, hi);
+    this.passes = [0, 1].map(() => new BandPass(f2, lo, hi));      // clip, band pass, clip, band pass (2: half the limiter's work)
     this.up = new Interpolator(lowpass(2 * Math.round(3.3 * fs / 2000 / 2) + 1, 3000, fs), this.M);
-    this.ph1 = 0; this.ph2 = 0;
-    this.env = 0;                                             // the limiter's envelope
+    this.env = 0; this.hold = 0;                              // the leveler
+    this.rel = Math.exp(-1 / (1.0 * f2)); this.holdN = Math.round(0.2 * f2);
+    this.L = Math.round(0.003 * f2);                          // the limiter: look-ahead, its delay line and gain
+    this.zr = new Float64Array(this.L); this.zi = new Float64Array(this.L);
+    this.r = new Float64Array(this.L).fill(1); this.mins = new Float64Array(this.L).fill(1); this.msum = this.L;
+    this.lp = 0; this.lg = 1; this.lrel = 1 - Math.exp(-1 / (0.05 * f2));
+    this.acc = { inPk: 0, lev: 1, gr: 1 };
+  }
+
+  takeStats() {
+    const a = this.acc;
+    this.acc = { inPk: 0, lev: a.lev, gr: 1 };
+    return { inDb: 20 * Math.log10(a.inPk + 1e-6), levelDb: 20 * Math.log10(a.lev + 1e-6), grDb: 20 * Math.log10(a.gr) };
   }
 
   setGainDb(db) { this.gain = 10 ** (db / 20); }
+  setCompDb(db) { this.comp = db > 0 ? 10 ** (db / 20) : 0; }
 
   /** audio: Float32Array at fs; returns a Float32Array of interleaved I, Q at fs (length 2 * floor-ish(audio.length)). */
   process(audio) {
     const n = audio.length, zero = new Float64Array(n), a = new Float64Array(n);
     for (let k = 0; k < n; k++) a[k] = audio[k];
     const [r1, i1] = this.dec.run(a, zero);
-    const m = r1.length, sr = new Float64Array(m), si = new Float64Array(m);
-    const w = 2 * Math.PI * this.fc / this.fs2;
-    for (let k = 0; k < m; k++) {                             // down by fc
-      const c = Math.cos(this.ph1), s = Math.sin(this.ph1);
-      sr[k] = r1[k] * c + i1[k] * s; si[k] = i1[k] * c - r1[k] * s;
-      this.ph1 += w;
+    const m = r1.length, re = Float64Array.from(r1), im = Float64Array.from(i1);
+    this.bp.run(re, im);
+    const P = this.peak, T = P, L = this.L;
+    let inPk = 0, lev = 1, grMin = 1;
+    for (let k = 0; k < m; k++) {                             // x2: the analytic signal of a real input; the leveler; the clipper
+      re[k] *= 2 * this.gain; im[k] *= 2 * this.gain;
+      const mag = Math.hypot(re[k], im[k]);
+      inPk = Math.max(inPk, mag);
+      if (mag > this.env) { this.env = mag; this.hold = this.holdN; }
+      else if (this.hold > 0) this.hold--;
+      else this.env *= this.rel;
+      let g = Math.min(this.maxGain, T / Math.max(this.env, 1e-9));
+      if (this.env < this.gate) g *= (this.env / this.gate) ** 2;
+      lev = g;
+      re[k] *= g; im[k] *= g;
+      if (this.comp) { re[k] *= this.comp; im[k] *= this.comp; }
     }
-    this.ph1 %= 2 * Math.PI;
-    const [r2, i2] = this.bp.run(sr, si);
-    const ur = new Float64Array(m), ui = new Float64Array(m);
-    for (let k = 0; k < m; k++) {                             // back up by fc, x2 (the analytic signal of a real input), limiter
-      const c = Math.cos(this.ph2), s = Math.sin(this.ph2);
-      let re = 2 * this.gain * (r2[k] * c - i2[k] * s), im = 2 * this.gain * (r2[k] * s + i2[k] * c);
-      this.ph2 += w;
-      const mag = Math.hypot(re, im);
-      this.env = mag > this.env ? mag : this.env * (1 - 1 / (0.3 * this.fs2));     // release about 0.3 s
-      const g = Math.min(this.maxGain, this.peak / Math.max(this.env, 1e-9));
-      re *= g; im *= g;
-      ur[k] = re; ui[k] = im;
+    for (const bp of this.passes) {      // also without the clipper: the same delay either way
+      if (this.comp) for (let k = 0; k < m; k++) { const v = Math.hypot(re[k], im[k]); if (v > T) { re[k] *= T / v; im[k] *= T / v; } }
+      bp.run(re, im);
     }
-    this.ph2 %= 2 * Math.PI;
+    // limiter: r the gain each sample needs, its minimum over L samples, averaged over L: never above r of the sample leaving
+    // the delay line (L - 1 samples late)
+    for (let k = 0; k < m; k++) {
+      const v = Math.hypot(re[k], im[k]), j = this.lp;
+      this.r[j] = v > P ? P / v : 1;
+      let mn = 1; for (let i = 0; i < L; i++) if (this.r[i] < mn) mn = this.r[i];
+      this.msum += mn - this.mins[j]; this.mins[j] = mn;
+      const s = this.msum / L;
+      this.lg = s < this.lg ? s : this.lg + (s - this.lg) * this.lrel;
+      const jo = (j + 1) % L;                                 // the oldest sample: L - 1 behind this one
+      const or = this.zr[jo], oi = this.zi[jo];
+      this.zr[j] = re[k]; this.zi[j] = im[k];
+      re[k] = or * this.lg; im[k] = oi * this.lg;
+      this.lp = jo;
+      grMin = Math.min(grMin, this.lg);
+    }
     const outR = new Float64Array(m * this.M), outI = new Float64Array(m * this.M);
-    const len = this.up.run(ur, ui, outR, outI, 0);
+    const len = this.up.run(re, im, outR, outI, 0);
     const out = new Float32Array(2 * len);
     for (let k = 0; k < len; k++) { out[2 * k] = Math.max(-1, Math.min(1, outR[k])); out[2 * k + 1] = Math.max(-1, Math.min(1, outI[k])); }
+    this.acc = { inPk: Math.max(this.acc.inPk, inPk), lev, gr: Math.min(this.acc.gr, grMin) };
     return out;
   }
 }
