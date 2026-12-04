@@ -11,6 +11,7 @@ Zdroje a přečtené revize:
 | eSpDR | https://github.com/h0m3us3r/eSpDR | `f279bf8` | 0BSD |
 | sdr-trx | https://github.com/jochenhammes/esp32-sdr-trx | `e1aebbf`, větev `research/iq-tx` `6de35a5` | 0BSD |
 | ESP-SDR | https://github.com/zodoczi/esp-sdr (fork ESPARGOS/esp-sdr), lokálně `fw/esp-sdr` | `4128c24` (release `s3-fw-2026.10.08b`), první commit `e605684` | GPL-3.0-or-later |
+| RTX-SA | https://github.com/barisdinc/ESP32-RTX-SA (doplněno 4. 12., krok 6) | `432af85` | 0BSD |
 
 Odkazy na řádky v textu jsou `soubor:řádek` v dané revizi. Pro IZ7PDX:
 `https://github.com/Photoluis/Esp32s3-cam-pdx-datv-beacon/blob/e182f356ea863e24d6e43644e6a01834246052f0/<soubor>#L<n>`.
@@ -25,6 +26,9 @@ Odkazy na řádky v textu jsou `soubor:řádek` v dané revizi. Pro IZ7PDX:
   - IZ7PDX („Parrot“) přepíná **rebootem**.
   - sdr-trx nahrává do RAM druhý image, což trvá ~8 s.
   - Doba přepnutí v jednom firmwaru je proto první věc k měření.
+  - *Doplněno 4. 12.:* vyřešeno v kroku 1 (ESP-SDR, 4 ms oběma směry). Dva image jsou u sdr-trx volba, ne omezení:
+    jeho TX image se po vysílání sám vrací do RX. RTX-SA (krok 6) z toho udělal jeden image s PTT
+    (RX→TX ~41 ms, TX→RX ~21 ms).
 - **Únik LO ani obraz I/Q nikdo na S3 jako vysílači nezměřil.** Vnitřní kalibrační smyčka TX→RX existuje v ROM S3,
   ale na S3 ji zatím nikdo nespustil.
 - **Nejlepší základ je ESP-SDR (GPL).** Má spojitý příjem bez mezer (IQS), který už dnes používá naše webová aplikace.
@@ -118,6 +122,8 @@ sdr-trx ve složce `esp32-sdr-trx/` (0BSD, + `cs4.patch` pro 500 ksps).
   - Amplituda kódem v `0x60006040[17:10]`: 0,28 dB/krok, rozsah 17,9 dB.
   - SSB: nežádoucí postranní pásmo 61–63 dB, IM3 33 dB.
   - **RX a TX jsou dva RAM image**, přepnutí přes `esptool load-ram` ~8 s (TX-RESEARCH.md:330-352).
+    Je to záměr (RX image bez kódu TX, málo RAM). `radio_tx_run()` po vysílání přijímač znovu nastaví sám
+    (radio.c:733-734), takže poloviční duplex v jednom image funguje, viz krok 6.
 - **I/Q playback `0x60033D64`** (TX-RESEARCH.md:374-473; research/iq-tx `docs/research/IQ-TX-PHASE-A.md`):
   - Bity: 13:0 počet−1, 15 rychlost 40/80 MS/s, 18 hotovo, 19 „hold“, 31 run. Buffer v bance 2.
   - Bit 18 `0x60006040` (generátor tónu) musí být po klíčování vynulovaný.
@@ -592,3 +598,68 @@ Nosná −2,6 až −3,7 dBm. Výchozí chyba krystalu (deska v klidu) −0,68 p
   FT8/OOK48 by nešly vůbec.
 - **GPS PPS později jen pro absolutní kmitočet:** varianta A, S3 měří společné TCXO a host opraví C3.
 - Deska TCXO je hotová. Pro ostatní je problém úprava modulu (C3 SuperMini Plus / S3-Zero), ne deska samotná.
+
+## Krok 6 – ESP32-RTX-SA: polární TX a RX v jednom image (4. 12.)
+
+Zdroj: https://github.com/barisdinc/ESP32-RTX-SA, revize `432af85` (repozitář vznikl 3. 12. 2026), 0BSD. Odkazy
+`soubor:řádek` jsou ve `firmware/src/` této revize. Je to samostatný transceiver na jedné ESP32-S3-DevKitC-1 (OLED,
+enkodér, PTT, mikrofon MAX9814) a obal esp32-sdr-trx (`e1aebbf`), sestavený s `ESPDR_NARROWBAND=1 ESPDR_TX=1
+ESPDR_BEACON=1`. Bare-metal, bez ESP-IDF build systému, jen `libphy.a`. Nic jsme neměřili, čísla jsou z jejich README
+(PlutoSDR, jedna deska).
+
+### Přepnutí TX ↔ RX
+
+Jeden image, PTT přepíná za chodu. Vlastní kód přepínání je jen tenká vrstva nad sdr-trx (radio.c:742-784):
+
+- **RX → TX** `radio_beacon_tune()` (radio.c:747-762), voláno z `set_frequency()` (main.c:117-136):
+  1. `release_receiver()` (radio.c:261-276): zastaví dump engine, vypne RX force a baseband a vrátí PBUS (zisky,
+     DC offsety, korekci I/Q) do stavu, v jakém je `configure_receiver()` našel.
+  2. `tune_pll(hz)` (radio.c:153-224): zapíše slovo SDM, počká na kalibraci PLL a pak **projde všech 512 kódů
+     kondenzátoru VCO** (20 µs na kód) a zafixuje střed nejdelšího zamčeného úseku.
+  3. `txcal_debuge_mode()` (`libphy.a`, testovací režim TX PHY). Ten může PLL posunout, proto
+  4. `tune_pll(hz)` znovu.
+  5. Klíčování `start_tx_tone_step(on, 0, TX_GAIN_WEAKEST, 0, 0, 0)` (radio.c:764).
+- **Během TX** se každých 25 µs (40 kHz) zapisuje jen kód zisku do `0x60006040[17:10]` a **dolní byte SDM**
+  (`I2C_SDM` reg 5) (radio.c:766-770, main.c:138-153). Změna kmitočtu, která nemění horní dva byty slova, se
+  nepřelaďuje (main.c:123-127). Offset se drží v rozsahu bytu 2…253, tj. asi ±57 kHz od středu.
+- **TX → RX** `radio_beacon_receive()` (radio.c:772-784): `start_tx_tone_step(0, …)`, `txcal_work_mode()` a
+  `reconfigure(true)` (radio.c:348-365). To je znovu `release_receiver()`, `tune_pll()` (sken 512 kódů),
+  `configure_receiver()` a 3 ms čekání na bit 5/6 v CKGEN (radio.c:360). LO přijímače je 50 kHz pod dialem.
+- **Časy (jejich měření, režim QO-100):** TX → RX 21 ms, RX → TX asi 41 ms. Odpovídá to rozboru: jeden sken
+  kondenzátoru ≥ 10,2 ms, RX → TX dělá dva skeny.
+- **Srovnání s naším krokem 1** (ESP-SDR, I/Q přes banku 2): 4 ms oběma směry. Nejvíc času u RTX-SA bere plný sken
+  VCO při každém přepnutí. Kdyby byl kód kondenzátoru pro TX i RX uložený, šlo by to zkrátit.
+
+### Polární modulace a její kvalita
+
+- **Princip:** testovací tón PHY, amplituda kódem zisku (0,28 dB/krok, rozsah ~18 dB), fáze přes kmitočet (dolní byte
+  SDM, krok 457,8 Hz, šum kvantizace tvarovaný zpětnou vazbou 2. řádu na 1/16 kroku) (main.c:138-153).
+- **SSB:** analytický signál z 31-tapového Hilbertu na 8 kHz, lineární interpolace na 40 kHz, úhel `z·conj(z₋₁)`
+  jako kmitočet a amplituda o jeden vzorek později (main.c:620-632).
+  - **Nosná −22 dB je záměrná.** `SSB_CARRIER 0.05` (main.c:60) přidává pilot (−26 dB proti špičce), protože
+    obálka s rozsahem 18 dB neumí nulu a fáze u nuly není definovaná.
+  - Druhé postranní pásmo −34 dB (LSB −32 dB). sdr-trx udává 61–63 dB; na DevKitC je to výrazně horší.
+- **AM** jen zisk, **FM** jen kmitočet (index 2,4 při tónu 1 kHz), **CW** nosná s náběhy 5 ms.
+- **Další artefakty, které uvádějí:**
+  - fázové skoky ~100° na ~0,5 ms každých ~105 ms (stejné v image sdr-trx, tedy od čipu nebo `libphy.a`);
+  - čáry 4–6 kHz pod nosnou −30 dB i v CW;
+  - podstavec od kvantizace PLL;
+  - spur přesně na 2400,000 a 2440,000 MHz (60 a 61 × 40 MHz), stejný mechanismus jako náš 58 × 40 MHz na 2320,000.
+- **Výkon:** jen „mikrowatty“ z PCB antény (číslo nemají). Naše I/Q z C3: +2,5 dBm lineárně.
+- **Kmitočet:** krystal DevKitC 55 kHz pod (23 ppm), teplotní model ze sdr-trx (deska 1) na jiné desce −160 Hz za 16 s
+  s korekcí, +60 Hz bez ní. S TCXO odpadá obojí.
+
+### Co z toho plyne pro nás
+
+- **Polární TX za I/Q z C3 nevyměníme.** Proti −67/−69 dBc (nosná / druhé postranní pásmo) je −22/−34 dB řádově
+  horší a rozsah obálky 18 dB nestačí pro řeč bez pilotu.
+- **Jednodeskový S3 TRX přes ESP-SDR (krok 1) je rychlejší** (4 ms proti 21/41 ms) a vysílá I/Q. RTX-SA jen
+  potvrzuje, že poloviční duplex na jednom S3 v praxi funguje i s PTT a QO-100 cyklem 200 ms TX / 800 ms RX.
+- **Užitečné kousky (0BSD, lze převzít):**
+  - sken kondenzátoru VCO se středem zamčeného úseku (radio.c:186-221) jako robustní ladění PLL;
+  - čtení teplotního čidla bare-metal (`radio_tx_temp()`, radio.c:544-573);
+  - `lo_plan.h` s režimem 5/6 (LO od ~1842 MHz), pro 2320 MHz nepotřebujeme;
+  - samostatný panel (OLED + enkodér, nastavení ve flash) jako vzor pro provoz bez PC.
+- **Ověřit u nás:** objevují se fázové skoky ~105 ms i v testovacím tónu C3/S3? U I/Q přes banku 2 je tón PHY vypnutý
+  (`stop_tx_tone`), takže spíš ne. Stačí delší záznam CW nosné a fázová analýza (`tools/`).
+
