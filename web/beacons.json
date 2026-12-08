@@ -1,5 +1,5 @@
 {
- "about": "13 cm beacons of IARU Region 1 (beacon segment 2320.8-2321.0 MHz) for the page's presets. Ours, edited by hand; sources: CRK beacon list (OK), DL0TUD interactive beacon list by DJ5CW (https://dl0tud.tu-dresden.de/beacons/, reception reports; 'last' = latest report). tools/beacons_update.py compares with DL0TUD. status: qrv | qrt. verified: date our values were checked; tools/beacons_update.py does not flag older DL0TUD reports against it.",
+ "about": "13 cm and 6 cm beacons of IARU Region 1 (beacon segments 2320.8-2321.0 and 5760.8-5761.0 MHz, OK beacons on 6 cm also near 5760.0; 6 cm for the C5) for the page's presets. Ours, edited by hand; sources: CRK beacon list (OK), DL0TUD interactive beacon list by DJ5CW (https://dl0tud.tu-dresden.de/beacons/, reception reports; 'last' = latest report). tools/beacons_update.py compares with DL0TUD. status: qrv | qrt. verified: date our values were checked; tools/beacons_update.py does not flag older DL0TUD reports against it.",
  "beacons": [
   {
    "call": "OK0EA",
@@ -232,6 +232,113 @@
    "src": "CRK",
    "verified": "2026-11-13",
    "note": "locator JN78DU confirmed by OK1CDJ (DL0TUD reports JN69DU)"
+  },
+  {
+   "call": "OK0EA",
+   "mhz": 5760.0275,
+   "loc": "JO70UP",
+   "status": "qrv",
+   "last": "2026-08-03",
+   "src": "CRK",
+   "note": "Cerna hora 1355 m, 3 W, 12 el. slot W, rubidium (CRK list 2026-08-03)"
+  },
+  {
+   "call": "OK0EL",
+   "mhz": 5760.03,
+   "loc": "JO70SQ",
+   "status": "qrv",
+   "last": "2026-08-03",
+   "src": "CRK",
+   "note": "Vrchlabi; prevadece.smoce.net 2026-12: temporarily off"
+  },
+  {
+   "call": "DB0AS",
+   "mhz": 5760.093,
+   "loc": "JN67CR",
+   "last": "2009-07-12",
+   "status": "qrv",
+   "src": "DL0TUD"
+  },
+  {
+   "call": "DB0MOT",
+   "mhz": 5760.8,
+   "loc": "JO40FF",
+   "last": "2015-12-12",
+   "status": "qrv",
+   "src": "DL0TUD"
+  },
+  {
+   "call": "DB0NCO",
+   "mhz": 5760.81,
+   "loc": "JN59JD",
+   "last": "2021-06-05",
+   "status": "qrv",
+   "src": "DL0TUD"
+  },
+  {
+   "call": "DB0FGB",
+   "mhz": 5760.828,
+   "loc": "JO50WB",
+   "last": "2026-11-06",
+   "status": "qrv",
+   "src": "DL0TUD"
+  },
+  {
+   "call": "DB0GW",
+   "mhz": 5760.85,
+   "loc": "JO31JK",
+   "last": "2007-04-05",
+   "status": "qrv",
+   "src": "DL0TUD"
+  },
+  {
+   "call": "DM0UB",
+   "mhz": 5760.85,
+   "loc": "JO62KK",
+   "last": "2024-10-31",
+   "status": "qrv",
+   "src": "DL0TUD"
+  },
+  {
+   "call": "I3EME/B",
+   "mhz": 5760.85,
+   "loc": "JN55WT",
+   "last": "2008-07-08",
+   "status": "qrv",
+   "src": "DL0TUD"
+  },
+  {
+   "call": "F5ZUO",
+   "mhz": 5760.866,
+   "loc": "JN12LL",
+   "last": "2008-01-06",
+   "status": "qrv",
+   "src": "DL0TUD"
+  },
+  {
+   "call": "OK0EK",
+   "mhz": 5760.87,
+   "loc": "JN89VJ",
+   "status": "qrv",
+   "last": "2026-08-03",
+   "src": "CRK",
+   "note": "Kelcsky Javornik"
+  },
+  {
+   "call": "OK0EKL",
+   "mhz": 5760.89,
+   "loc": "JO60LJ",
+   "last": "2025-09-03",
+   "status": "qrv",
+   "src": "DL0TUD"
+  },
+  {
+   "call": "OK0EB/B",
+   "mhz": 5760.97,
+   "loc": "JN78DU",
+   "last": "2025-12-12",
+   "status": "qrv",
+   "src": "DL0TUD"
   }
  ]
 }

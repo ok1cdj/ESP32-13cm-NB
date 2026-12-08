@@ -7,7 +7,8 @@
 The page talks to the boards through this bridge when it is served by it (it asks /bridge.json), in any browser. (Web Serial
 in Chrome on Linux fails on a port that pyserial, esptool or idf.py monitor used last: they leave VMIN = 0, Chrome's first read
 returns 0 bytes and it reports "The device has been lost"; see nbports.tty_release.)
-ws://localhost:PORT/serial/s3 and /serial/c3 carry the raw bytes both ways (ports from tools/nbports.py). One client per board:
+ws://localhost:PORT/serial/s3, /serial/c3 and /serial/c5 (the C5 NB transceiver, c5nb: receiver and transmitter on one port)
+carry the raw bytes both ways (ports from tools/nbports.py; bridge.json lists those plugged in). One client per board:
 a new connection replaces the old one. Listens on 127.0.0.1 only.
 """
 import argparse
@@ -24,10 +25,10 @@ from websockets.datastructures import Headers
 from websockets.http11 import Response
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from nbports import RX_PORT, TX_PORT, tty_release  # noqa: E402
+from nbports import C5_PORT, RX_PORT, TX_PORT, tty_release  # noqa: E402
 
 WEB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "web")
-BOARDS = {"/serial/s3": RX_PORT, "/serial/c3": TX_PORT}
+BOARDS = {"/serial/s3": RX_PORT, "/serial/c3": TX_PORT, "/serial/c5": C5_PORT}
 active = {}                                                    # path -> the connection that has the board
 
 
@@ -41,7 +42,8 @@ def process_request(conn, request):
     if path in BOARDS:
         return None
     if path == "/bridge.json":
-        body = json.dumps({"version": 1, "s3": "/serial/s3", "c3": "/serial/c3", "ports": {"s3": RX_PORT, "c3": TX_PORT}}).encode()
+        ports = {k: v for k, v in (("s3", RX_PORT), ("c3", TX_PORT), ("c5", C5_PORT)) if os.path.exists(v)}
+        body = json.dumps({"version": 2, "s3": "/serial/s3", "c3": "/serial/c3", "c5": "/serial/c5", "ports": ports}).encode()
         return Response(200, "OK", Headers([("Content-Type", "application/json"), ("Content-Length", str(len(body))),
                                             ("Cache-Control", "no-store")]), body)
     rel = "index.html" if path in ("/", "") else path.lstrip("/")

@@ -7,6 +7,7 @@ import os
 
 TX_PORT = os.environ.get("TX_PORT", "/dev/serial/by-id/usb-Espressif_USB_JTAG_serial_debug_unit_7C:4F:AD:D1:B4:0C-if00")  # ESP32-C3 SuperMini Plus, TCXO
 RX_PORT = os.environ.get("RX_PORT", "/dev/serial/by-id/usb-Espressif_USB_JTAG_serial_debug_unit_A0:F2:62:EA:C5:70-if00")  # Waveshare ESP32-S3-Zero, TCXO
+C5_PORT = os.environ.get("C5_PORT", "/dev/serial/by-id/usb-Espressif_USB_JTAG_serial_debug_unit_D0:CF:13:E5:59:98-if00")  # NiceMCU ESP32-C5 Mini, 48 MHz TCXO, c5nb (13 + 6 cm TRX)
 SA_PORT = os.environ.get("SA_PORT", "/dev/serial/by-id/usb-tinysa.org_tinySA4_400-if00")                                   # tinySA Ultra+ ZS-407
 # Python of ESP32-DATV-RX (espdr, the S3 receiver tools)
 RX_VENV = os.environ.get("RX_VENV", os.path.expanduser("~/projekty/ESP32-ATV/third_party/ESP32-DATV-RX/.venv/bin/python"))

@@ -19,9 +19,10 @@ import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * The bridge, a foreground service: the boards on USB (303a:1001, the S3 receiver and the C3 transmitter, told apart by
- * asking them "CAPS": ESP-SDR answers CAPS, the C3's cw-beacon an ERR with its commands, which does not switch its beacon
- * off) and the page's server on 127.0.0.1:[PORT]. A WebSocket on /serial/s3 or /serial/c3 gets that board's bytes both ways;
+ * The bridge, a foreground service: the boards on USB (303a:1001, the S3 receiver and the C3 transmitter, or the C5 transceiver
+ * (c5nb, 13 + 6 cm, both on one port), told apart by asking them "CAPS": ESP-SDR answers CAPS, the C5 "CAPS C5NB ...", the C3's
+ * cw-beacon an ERR with its commands, which does not switch its beacon off) and the page's server on 127.0.0.1:[PORT]. A
+ * WebSocket on /serial/s3, /serial/c3 or /serial/c5 gets that board's bytes both ways;
  * a new one replaces the old. The bytes are passed on unchanged: the page speaks to the boards as it does over Web Serial.
  * A board plugged in later is added when the activity starts the service again (after its permission); one unplugged is dropped.
  */
@@ -29,7 +30,7 @@ class BridgeService : Service() {
     companion object {
         const val PORT = 8080
         /** In /bridge.json: the page asks for a newer app when it needs a newer bridge (tools/web_bridge.py says the same). */
-        const val BRIDGE_VERSION = 1
+        const val BRIDGE_VERSION = 2                         // 2: /serial/c5 (the C5 transceiver)
         @Volatile var status: String = "stopped"
             private set
         @Volatile var running = false
@@ -113,9 +114,12 @@ class BridgeService : Service() {
     }
 
     private fun summary() =
-        "http://localhost:$PORT  –  S3 ${if (boards.containsKey("s3")) "ready" else "missing"}, C3 ${if (boards.containsKey("c3")) "ready" else "missing"}"
+        if (boards.containsKey("c5") && !boards.containsKey("s3") && !boards.containsKey("c3")) "http://localhost:$PORT  –  C5 ready"
+        else "http://localhost:$PORT  –  S3 ${if (boards.containsKey("s3")) "ready" else "missing"}, C3 ${if (boards.containsKey("c3")) "ready" else "missing"}" +
+            if (boards.containsKey("c5")) ", C5 ready" else ""
 
-    /** "s3", "c3" or null: an empty line first (it stops a stream left running on the S3), then CAPS. */
+    /** "s3", "c3", "c5" or null: an empty line first (it stops a stream left running on the S3 or the C5), then CAPS; the CAPS
+     *  line is read whole (C5NB in it: the C5). */
     private fun identify(cdc: UsbCdc): String? {
         val buf = ByteArray(16384)
         cdc.write("\n".toByteArray())
@@ -128,7 +132,8 @@ class BridgeService : Service() {
             while (System.currentTimeMillis() - t0 < 1200) {
                 val n = cdc.read(buf, 100)
                 if (n > 0) sb.append(String(buf, 0, n, Charsets.ISO_8859_1))
-                if (sb.contains("CAPS ")) return "s3"
+                val caps = sb.indexOf("CAPS ")
+                if (caps >= 0 && sb.indexOf("\n", caps) > 0) return if (sb.indexOf("C5NB", caps) > 0) "c5" else "s3"
                 if (sb.contains("commands: INFO")) return "c3"
             }
         }
@@ -136,7 +141,7 @@ class BridgeService : Service() {
     }
 
     private fun bridgeJson(): String = JSONObject()
-        .put("version", BRIDGE_VERSION).put("s3", "/serial/s3").put("c3", "/serial/c3")
+        .put("version", BRIDGE_VERSION).put("s3", "/serial/s3").put("c3", "/serial/c3").put("c5", "/serial/c5")
         .put("ports", JSONObject().apply { for ((r, b) in boards) put(r, "USB ${b.dev.deviceName} ${serialOf(b.dev)}") })
         .toString()
 

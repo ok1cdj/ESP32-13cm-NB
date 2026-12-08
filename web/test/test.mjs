@@ -1,7 +1,7 @@
 // Node tests of the page's protocol and DSP modules.
 //   node web/test/test.mjs [recording.cf32]     (default build/rx/iqs_cw.cf32: the C3 CW beacon recorded by tools/iqs_record.py)
 import { readFileSync } from "node:fs";
-import { IqsParser, crc32, tuning, pllActual } from "../iqs.js";
+import { IqsParser, crc32, tuning, pllActual, PROFILES } from "../iqs.js";
 import { Spectrum, CwDemod, Demod, Fft, TxChain, TestTones } from "../dsp.js";
 import { locToLatLon, latLonToLoc, distBearing } from "../geo.js";
 
@@ -12,6 +12,22 @@ check(crc32(new TextEncoder().encode("123456789")) === 0xcbf43926, "crc32 check 
 const t = tuning(2320.05e6);
 check(t.mhz === 2316 && t.fofsKhz === 50 && Math.abs(t.centerHz - 2320049804.6875) < 1e-3, `tuning 2320.05 MHz -> FREQ ${t.mhz} FOFS ${t.fofsKhz}, centre ${t.centerHz}`);
 check(Math.abs(pllActual(2320029602) - 2320029602) < 458, "pllActual within one step");
+// the C5 (c5nb): LO 125 kHz below the centre, kHz steps, 6 cm too
+{
+  const c = tuning(2320.05e6, PROFILES.c5), d = tuning(5760.05e6, PROFILES.c5);
+  check(c.mhz === 2319 && c.fofsKhz === 925 && c.centerHz === 2320.05e6, `C5 tuning 2320.05 MHz -> FREQ ${c.mhz} FOFS ${c.fofsKhz}, centre ${c.centerHz}`);
+  check(d.mhz === 5759 && d.fofsKhz === 925 && d.centerHz === 5760.05e6, `C5 tuning 5760.05 MHz -> FREQ ${d.mhz} FOFS ${d.fofsKhz}, centre ${d.centerHz}`);
+}
+// the C5's SSB fill reports (0xB7 fill_lo fill_hi underruns) between its text lines, also split over chunks
+{
+  const lines = [], fills = [];
+  const p = new IqsParser((l) => lines.push(l), () => {}, (f, u) => fills.push([f, u]));
+  const enc = (x) => new TextEncoder().encode(x);
+  const all = new Uint8Array([...enc("OK SSB LO 1 RATE 50000\r\n"), 0xb7, 0x0a, 0x0f, 3, 0xb7, 0xa0, 0x0f, 4, ...enc("SSB END pairs 9\r\n")]);
+  p.push(all.subarray(0, 27)); p.push(all.subarray(27));
+  check(lines.join("|") === "OK SSB LO 1 RATE 50000|SSB END pairs 9" && fills.length === 2 && fills[0][0] === 0x0f0a && fills[1][1] === 4,
+        `C5 fill reports parsed: ${JSON.stringify(fills)} lines ${JSON.stringify(lines)}`);
+}
 
 // FFT: a bin-centred tone lands in its bin
 {
@@ -235,7 +251,8 @@ check(e3 < 0.05 * demod2.level, `2 kHz off: level ${(e3 / demod2.level).toExpone
   const lp = distBearing(locToLatLon("IO91WM"), locToLatLon("JN18EU"));
   check(Math.abs(lp.km - 340) < 15 && Math.abs(lp.deg - 150) < 10, `London-Paris ${lp.km.toFixed(0)} km ${lp.deg.toFixed(0)} deg`);
   const bj = JSON.parse(readFileSync(new URL("../beacons.json", import.meta.url)));
-  check(bj.beacons.every((b) => locToLatLon(b.loc) && b.mhz >= 2320.8 && b.mhz <= 2321), `beacons.json: ${bj.beacons.length} beacons, valid locators and frequencies`);
+  const inSegment = (f) => (f >= 2320.8 && f <= 2321) || (f >= 5760 && f <= 5761);   // 13 cm, 6 cm (OK beacons near 5760.0)
+  check(bj.beacons.every((b) => locToLatLon(b.loc) && inSegment(b.mhz)), `beacons.json: ${bj.beacons.length} beacons (13 cm ${bj.beacons.filter((b) => b.mhz < 3000).length}, 6 cm ${bj.beacons.filter((b) => b.mhz > 3000).length}), valid locators and frequencies`);
 }
 
 console.log(fails ? `${fails} FAILED` : "all passed");

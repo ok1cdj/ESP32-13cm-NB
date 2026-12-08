@@ -1,20 +1,27 @@
-// IQS stream of the ESP-SDR firmware on the ESP32-S3 (zodoczi/esp-sdr, docs/iq-stream.md), written from the protocol description.
+// IQS stream of the ESP-SDR firmware on the ESP32-S3 (zodoczi/esp-sdr, docs/iq-stream.md), written from the protocol description;
+// the ESP32-C5 NB transceiver (c5nb) streams the same frames from its own front end (PROFILES.c5).
 // Text commands end in "\n"; replies are text lines; after "IQS ..." binary frames follow until "IQSEND ...".
 // Frame: "IQS1", u32 sequence, u64 sample index, u16 samples, u8 bits, u8 flags, u16 decimation, u8 gain, u8 shift,
 // interleaved I, Q (int8 / int16 LE / 4-bit nibbles), u32 CRC32 (zlib) of header and payload. No DOM here: also used by Node tests.
 
 export const RING_HZ = 16e6;
 export const PLL_STEP = 30e6 / 65536;          // the PLL rounds the LO down to this step (as the C3 does)
+/** The receivers: the rate the stream's filter starts from (mode 2: the LO ringHz / 4 below the centre), the PLL's step, the
+ *  decimations the firmware takes. The C5 reads its IQ estimator at 500 kS/s and takes kHz (its PLL step still to be measured). */
+export const PROFILES = {
+  s3: { name: "S3", ringHz: RING_HZ, pllStep: PLL_STEP, decims: [64, 128, 256, 512, 1024], gainMax: 82 },
+  c5: { name: "C5", ringHz: 500e3, pllStep: 1e3, decims: [8], gainMax: 89 },
+};
 
 /** The frequency the PLL settles on for a request of fHz. */
-export function pllActual(fHz) {
-  return Math.floor(fHz / PLL_STEP + 1e-9) * PLL_STEP;
+export function pllActual(fHz, prof = PROFILES.s3) {
+  return Math.floor(fHz / prof.pllStep + 1e-9) * prof.pllStep;
 }
 
-/** Tuning for a centre frequency: mode 2 (fs/4 rotation) with the LO 4 MHz below, in whole kHz. */
-export function tuning(centerHz) {
-  const loKhz = Math.round((centerHz - RING_HZ / 4) / 1e3);
-  return { mhz: Math.floor(loKhz / 1000), fofsKhz: loKhz % 1000, centerHz: pllActual(loKhz * 1e3) + RING_HZ / 4 };
+/** Tuning for a centre frequency: mode 2 (fs/4 rotation) with the LO ringHz / 4 below (S3: 4 MHz, C5: 125 kHz), in whole kHz. */
+export function tuning(centerHz, prof = PROFILES.s3) {
+  const loKhz = Math.round((centerHz - prof.ringHz / 4) / 1e3);
+  return { mhz: Math.floor(loKhz / 1000), fofsKhz: loKhz % 1000, centerHz: pllActual(loKhz * 1e3, prof) + prof.ringHz / 4 };
 }
 
 const CRC_TABLE = (() => {
@@ -41,9 +48,11 @@ const MAGIC = [0x49, 0x51, 0x53, 0x31];       // "IQS1"
  * conjugated (RF up = frequency up), in counts of the frame's bit depth.
  */
 export class IqsParser {
-  constructor(onLine, onSamples) {
+  /** onFill(fill, underruns): the C5's SSB fill reports (0xB7 fill_lo fill_hi underruns between lines); null: none expected */
+  constructor(onLine, onSamples, onFill = null) {
     this.onLine = onLine;
     this.onSamples = onSamples;
+    this.onFill = onFill;
     this.buf = new Uint8Array(1 << 16);
     this.len = 0;
     this.reset();
@@ -65,6 +74,12 @@ export class IqsParser {
     let p = 0;
     const b = this.buf;
     for (;;) {
+      if (this.onFill && b[p] === 0xb7 && p < this.len) {          // a fill report of the C5's SSB stream
+        if (this.len - p < 4) break;
+        this.onFill(b[p + 1] | b[p + 2] << 8, b[p + 3]);
+        p += 4;
+        continue;
+      }
       if (this.len - p >= 4 && b[p] === MAGIC[0] && b[p + 1] === MAGIC[1] && b[p + 2] === MAGIC[2] && b[p + 3] === MAGIC[3]) {
         if (this.len - p < 24) break;
         const dv = new DataView(b.buffer, b.byteOffset + p);
@@ -119,13 +134,16 @@ function unpack(b, off, n, bits) {
 }
 
 /**
- * The S3 over Web Serial (browser only). Commands wait for their reply line; the stream runs until stop().
+ * The S3 (or the C5: prof PROFILES.c5) over Web Serial (browser only). Commands wait for their reply line; the stream runs until
+ * stop(). onText(line): every text line (the C5's transmitter answers on the same port); onFill: see IqsParser.
  */
 export class S3Radio {
-  constructor(onSamples, onLog) {
+  constructor(onSamples, onLog, prof = PROFILES.s3, onFill = null) {
     this.onLog = onLog || (() => {});
+    this.prof = prof;
+    this.onText = null;
     this.waiters = [];
-    this.parser = new IqsParser((l) => this._line(l), onSamples);
+    this.parser = new IqsParser((l) => this._line(l), onSamples, onFill);
     this.streaming = false;
     this.onPps = null;                                     // GPS 1 PPS lines in the stream (ESP-SDR fork, branch nb-gps)
     this.q = Promise.resolve();
@@ -183,6 +201,7 @@ export class S3Radio {
     const pps = /^PPS (\d+) (-?\d+) (\d+)$/.exec(l);        // in the stream after each PPS edge: valid edges, ppb, seconds averaged
     if (pps) { this.onPps?.({ valid: Number(pps[1]), ppb: Number(pps[2]), n: Number(pps[3]) }); return; }
     this.onLog(l);
+    this.onText?.(l);
     const w = this.waiters.findIndex((x) => x.match(l));
     if (w >= 0) this.waiters.splice(w, 1)[0].resolve(l);
   }
@@ -205,7 +224,12 @@ export class S3Radio {
   /** A command; resolves with its reply line (OK / value), rejects on ERR. */
   cmd(c, match) { return this._excl(() => this._cmd(c, match)); }
 
-  async _cmd(c, match = (l) => !l.startsWith("I (") && !l.startsWith("IQS")) {
+  async _cmd(c, match) {
+    // the C5 also sends lines of its own (its transmitter's: CW END when a command stopped its beacon ...): there only its
+    // answer to this command, "OK <command> ..." or ERR
+    const w = c.split(" ")[0];
+    match ||= this.prof === PROFILES.c5 ? (l) => l.startsWith(`OK ${w}`) || l.startsWith("ERR")
+      : (l) => !l.startsWith("I (") && !l.startsWith("IQS");
     const p = this._wait(match);
     await this.send(c);
     const r = await p;
@@ -216,7 +240,7 @@ export class S3Radio {
   start(centerHz, decim = 256, bits = 16, gain = null) { return this._excl(() => this._start(centerHz, decim, bits, gain)); }
 
   async _start(centerHz, decim, bits, gain) {
-    const t = tuning(centerHz);
+    const t = tuning(centerHz, this.prof);
     await this._cmd(`FOFS ${t.fofsKhz}`);
     await this._cmd(`FREQ ${t.mhz}`);
     await this._cmd(gain === null ? "GAIN HARDWARE" : `GAIN MANUAL ${gain}`);
@@ -226,7 +250,7 @@ export class S3Radio {
     const r = await p;
     if (r.startsWith("ERR")) throw new Error(r);
     this.streaming = true;
-    return { fs: RING_HZ / decim, centerHz: t.centerHz, reply: r };
+    return { fs: this.prof.ringHz / decim, centerHz: t.centerHz, reply: r };
   }
 
   /** Retune a running stream ("T <MHz> <kHz>": PLL only, ~9 ms gap, the sample numbering goes on, the gap is flagged).
@@ -234,7 +258,7 @@ export class S3Radio {
    *  the LO although IQSEND counted it; app.js restarts the stream instead (RETUNE_IN_STREAM). */
   async retune(centerHz) {
     if (!this.streaming) throw new Error("no stream to retune");
-    const t = tuning(centerHz);
+    const t = tuning(centerHz, this.prof);
     this.retunes = (this.retunes || 0) + 1;
     await this.send(`T ${t.mhz} ${t.fofsKhz}`);
     return t.centerHz;

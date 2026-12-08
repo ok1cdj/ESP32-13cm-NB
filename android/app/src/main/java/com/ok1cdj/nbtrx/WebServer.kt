@@ -12,7 +12,7 @@ import java.security.MessageDigest
 
 /**
  * The page's server on 127.0.0.1, as tools/web_bridge.py on the PC: plain HTTP for the files of the page (from [files]: see PageFiles)
- * and /bridge.json, and WebSocket (RFC 6455, binary frames) for /serial/s3 and /serial/c3, which [onSocket] connects to a board.
+ * and /bridge.json, and WebSocket (RFC 6455, binary frames) for /serial/s3, /serial/c3 and /serial/c5, which [onSocket] connects to a board.
  * Small on purpose: GET only, one request per connection, no TLS (the browser treats localhost as a secure context).
  */
 class WebServer(

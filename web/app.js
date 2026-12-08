@@ -1,5 +1,6 @@
-// The page: S3 receiver (spectrum, waterfall, CW audio) and C3 beacon control, through tools/web_bridge.py or Web Serial.
-import { S3Radio, WsPort, pllActual } from "./iqs.js";
+// The page: S3 receiver (spectrum, waterfall, CW audio) and C3 beacon control, through tools/web_bridge.py or Web Serial;
+// or the ESP32-C5 NB transceiver (c5nb) on one port, 13 cm and 6 cm, which takes both rows (half duplex).
+import { S3Radio, WsPort, pllActual, PROFILES } from "./iqs.js";
 import { Spectrum, Demod, TxChain, TestTones } from "./dsp.js";
 import { locToLatLon, latLonToLoc, distBearing } from "./geo.js";
 
@@ -13,7 +14,11 @@ let bridge = null;
 // ?webserial: Web Serial even when the bridge serves the page
 const bridgeReady = (new URLSearchParams(location.search).has("webserial") ? Promise.resolve(null)
   : fetch("bridge.json", { cache: "no-store" }).then((r) => (r.ok ? r.json() : null)).catch(() => null))
-  .then((b) => { bridge = b; if (b) log(`bridge: S3 ${b.ports.s3 ?? "missing"}, C3 ${b.ports.c3 ?? "missing"}`, "ok"); return b; });
+  .then((b) => {
+    bridge = b;
+    if (b) log(`bridge: S3 ${b.ports.s3 ?? "missing"}, C3 ${b.ports.c3 ?? "missing"}` + (b.ports.c5 ? `, C5 ${b.ports.c5}` : ""), "ok");
+    return b;
+  });
 
 async function pickPort(which) {
   await bridgeReady;
@@ -46,6 +51,37 @@ function log(msg, cls = "") {
   while ($("log").childElementCount > 200) $("log").lastChild.remove();
 }
 
+/* ------------------------------------------------------------ bands
+ * 13 cm on every receiver; 6 cm only on the C5 (the S3 and the C3 do not reach 5.7 GHz). The band sets the defaults of the
+ * centre, the listen frequency and the transmitter's F, the presets and the beacons in the list. */
+const BANDS = {
+  13: { name: "13 cm", fMin: 2300, fMax: 2450, def: 2320.05,
+        presets: [["2320.050,2320.050,256", "test beacon 2320.050"], ["2320.890,2320.804,64", "beacon segment 2320.79–2320.99 (250 kS/s)"]] },
+  6: { name: "6 cm", fMin: 5650, fMax: 5850, def: 5760.05,
+       presets: [["5760.050,5760.050,256", "test beacon 5760.050"], ["5760.900,5760.900,256", "beacon segment, centre 5760.900"]] },
+};
+const band = () => BANDS[$("band").value] || BANDS[13];
+function bandUi() {
+  const b = band();
+  document.title = `NB ${b.name} transceiver`;
+  $("title").textContent = `NB ${b.name} TRX`;
+  fillPresets();
+}
+function setBand(key, quiet) {
+  $("band").value = key;
+  store.set("nb.band", key);
+  const b = band(), f = b.def.toFixed(3);
+  $("center").value = f; $("c3f").value = f;
+  setListen(b.def * 1e6);
+  bandUi();
+  applyHint();
+  if (!quiet) { log(`band ${b.name}`); applyCenter(); }
+}
+$("band").onchange = () => {
+  if ($("band").value === "6" && st.s3 && !st.c3?.c5) log("6 cm needs the C5: the S3 and the C3 stop at 2.5 GHz", "err");
+  setBand($("band").value);
+};
+
 /* ------------------------------------------------------------ S3 */
 
 function disconnectedS3() {
@@ -53,22 +89,51 @@ function disconnectedS3() {
   $("gpsl").style.display = "none"; $("gpsinfo").textContent = "";
   $("s3conn").textContent = "Connect S3"; $("s3info").textContent = "not connected"; $("s3info").className = "stat";
   $("start").disabled = true; streamUi(false);
+  if (st.c3?.c5) disconnectedC3();
+  boardUi();
+}
+
+/** The rows' names, the rate list and the gain range follow the receiver (S3 or C5). One Connect button finds the boards
+ *  (the C5, or the S3 and the C3); a connected board shows its Disconnect button. */
+const RATES_S3 = $("rate").innerHTML;
+function boardUi() {
+  const c5 = !!st.c3?.c5;
+  $("s3conn").style.display = st.s3 ? "" : "none";
+  $("c3conn").style.display = st.c3 && !c5 ? "" : "none";
+  $("autoconn").style.display = st.s3 && st.c3 ? "none" : "";
+  if (c5 !== (st.ratesC5 || false)) {
+    st.ratesC5 = c5;
+    $("rate").innerHTML = c5 ? '<option value="8,16" selected>62.5 kS/s · 16 bit</option><option value="8,8">62.5 kS/s · 8 bit</option>' : RATES_S3;
+  }
+  $("gain").max = (c5 ? PROFILES.c5 : PROFILES.s3).gainMax;
+  // the C5 has no AGC in its firmware (GAIN HARDWARE would only fix the gain at 50): manual gain only, until its overload
+  // threshold is measured
+  const auto = $("gainmode").querySelector('option[value="auto"]');
+  auto.disabled = c5;
+  auto.textContent = c5 ? "AGC (not on the C5)" : "AGC";
+  if (c5 && $("gainmode").value === "auto") $("gainmode").value = "man";
+  $("gain").disabled = $("gainmode").value !== "man";
+  $("dccal").style.display = c5 ? "none" : "";
+  showAmpDbm();
 }
 
 /** Opens the S3 on port and checks INFO; throws (with the port closed again) when it is something else. */
 async function connectS3(port) {
   if (st.c3 && port === st.c3.port) throw new Error("this port is the C3's: pick the other one");
+  if (st.c3?.c5) throw new Error("the C5 is connected: it receives itself");
   const r = new S3Radio(onSamples, (l) => { if (!/^(I \(|PPS |GPS )/.test(l)) log("S3: " + l); });
   r.onPps = (p) => ppsUpdate(p);
   try {
     await r.open(port);
     let info = "";
-    for (let i = 0; i < 3 && !info; i++) info = await r.cmd("INFO", (l) => /^(S3SDR|ESP32DATV|ERR)/.test(l)).catch(() => "");
+    for (let i = 0; i < 3 && !info; i++) info = await r.cmd("INFO", (l) => /^(S3SDR|ESP32DATV|C5NB|ERR)/.test(l)).catch(() => "");
+    if (info.startsWith("C5NB")) { await r.close(); return connectC5(port); }
     if (!info.startsWith("S3SDR")) throw new Error(info ? `not an S3 with ESP-SDR (${info}): pick the other port` : "the S3 does not answer INFO");
     st.s3 = r;
     $("s3info").textContent = info; $("s3info").className = "stat ok";
     $("s3conn").textContent = "Disconnect S3";
     $("start").disabled = false;
+    boardUi();
   } catch (e) {
     await r.close();
     throw e;
@@ -77,13 +142,80 @@ async function connectS3(port) {
 
 $("s3conn").onclick = async () => {
   if (st.s3) { await st.s3.close().catch(() => {}); disconnectedS3(); return; }
+  await bridgeReady;
+  if (bridge?.ports?.c5 && !bridge.ports.s3) { await connectC5(await pickPort("c5")).catch((e) => log("C5: " + e.message, "err")); return; }
   try { await connectS3(await pickPort("s3")); } catch (e) { log("S3: " + e.message, "err"); }
 };
 
+/* ------------------------------------------------------------ C5 (c5nb): receiver and transmitter on one port
+ * The C5 takes the S3 row (st.s3: S3Radio with PROFILES.c5) and the C3 row (st.c3: the same port, the C3's commands). It has one
+ * radio: any byte ends its stream, so a command for the transmitter stops the stream first (c5Quiet) and the stream comes back
+ * after a setting (C5_RESUME_MS later) or after the end of a transmission (SSB END, CW SENT ...). CW ON is the beacon: it keeps
+ * the air until Start (or any other command). No DC calibration (it needs a second receiver). */
+const C5_TX = /^(SSB ON|CW SEND |CW ON$|BDC TEST on)/;
+const C5_RESUME_MS = 600;
+async function connectC5(port) {
+  if (st.s3 || st.c3) throw new Error("disconnect the S3 and the C3 first: the C5 takes both rows");
+  let c3 = null;
+  const r = new S3Radio(onSamples, (l) => { if (!/^(I \(|IQS)/.test(l)) log("C5: " + l); }, PROFILES.c5,
+                        (fill, under) => { if (c3) { c3.fill = fill; c3.under = under; c3.fillAt = performance.now(); } });
+  try {
+    await r.open(port);
+    let info = "";
+    for (let i = 0; i < 3 && !info; i++) info = await r.cmd("INFO", (l) => /^(C5NB|S3SDR|ESP32DATV|ERR)/.test(l)).catch(() => "");
+    if (!info.startsWith("C5NB")) throw new Error(info ? `not the C5 NB transceiver (${info})` : "the C5 does not answer INFO");
+    r.noGps = true;
+    c3 = { c5: r, name: "C5", port, lines: [], writer: { write: (u8) => r.writer.write(u8) } };
+    r.onText = (l) => c3Line(c3, l);
+    st.s3 = r; st.c3 = c3;
+    $("s3info").textContent = info; $("s3info").className = "stat ok";
+    $("s3conn").textContent = "Disconnect C5"; $("c3conn").textContent = "Disconnect C5";
+    $("start").disabled = false;
+    for (const id of ["cwon", "cwoff", "c3set", "ptt", "txbtn", "cwsend"]) $(id).disabled = false;
+    boardUi();
+    await c3send("CW");                                      // its settings (c3.cfg)
+    log("C5 connected: receiver and transmitter on one board, half duplex" + ($("band").value === "6" ? ", 6 cm" : ""), "ok");
+  } catch (e) {
+    await r.close();
+    st.s3 = null; st.c3 = null;
+    throw e;
+  }
+}
+/** Before a command to the C5: its stream stops (any byte would end it anyway); it comes back after settings, or after a transmission. */
+async function c5Quiet(line) {
+  clearTimeout(st.c5timer);
+  const r = st.s3;
+  if (r?.streaming) {
+    st.c5resume = true;
+    await r.stop().catch(() => {});
+    streamUi(false);
+  }
+  if (/^(CW ON|BDC TEST on)/.test(line)) { st.c5resume = false; return; }   // the beacon keeps the air until Start
+  if (!C5_TX.test(line)) c5ResumeSoon(C5_RESUME_MS);
+}
+function c5ResumeSoon(ms) {
+  clearTimeout(st.c5timer);
+  if (!st.c5resume) return;
+  st.c5timer = setTimeout(() => {
+    const c3 = st.c3;
+    if (!st.c5resume || !c3?.c5 || st.s3?.streaming) return;
+    c5SsbStale(c3);
+    const busy = st.tx ? "TX on" : c3.ssbBusy ? "SSB run" : c3.sending ? "CW SEND" : "";
+    if (busy) { log(`RX back after the ${busy}`); return; }      // its end (SSB END, CW SENT ...) tries again
+    st.c5resume = false;
+    log("RX back");
+    startStream();
+  }, ms);
+}
+/** An SSB run that left no trace (no fill report for 2 s, no TX on the page): its SSB END was lost; not busy any more. */
+function c5SsbStale(c3) {
+  if (c3.ssbBusy && !st.tx && performance.now() - (c3.fillAt || c3.ssbAt || 0) > 2000) { c3.ssbBusy = false; log("C5: no SSB END came, taken as ended", "hint"); }
+}
+
 // a board that resets or is unplugged: drop it, so that "Connect" starts afresh
 navigator.serial?.addEventListener("disconnect", (e) => {
-  if (st.s3 && e.target === st.s3.port) { log("S3 gone (reset or USB)", "err"); disconnectedS3(); }
-  if (st.c3 && e.target === st.c3.port) { log("C3 gone (reset or USB)", "err"); disconnectedC3(); }
+  if (st.s3 && e.target === st.s3.port) { log(`${st.s3.prof.name} gone (reset or USB)`, "err"); disconnectedS3(); }
+  if (st.c3 && !st.c3.c5 && e.target === st.c3.port) { log("C3 gone (reset or USB)", "err"); disconnectedC3(); }
 });
 
 // The gain can only be set between runs: a running stream is stopped and started again with it (a short dropout).
@@ -185,7 +317,7 @@ function streamUi(on) {
 // The C3's DC correction is lost at every reset of the C3 (its PHY calibrates anew at start): with both boards up and the
 // stream running, ask for Calibrate DC until it has run on this connection of the C3.
 function calHint() {
-  const need = !!(st.s3?.streaming && st.c3 && !st.c3.calDone && !st.calRunning);
+  const need = !!(st.s3?.streaming && st.c3 && !st.c3.c5 && !st.c3.calDone && !st.calRunning);
   $("dccal").classList.toggle("hint", need);
   if (need && !st.c3.calHinted) {
     st.c3.calHinted = true;
@@ -195,6 +327,10 @@ function calHint() {
 $("start").onclick = () => (st.s3?.streaming ? stopStream() : startStream());
 
 async function startStream() {
+  const c3 = st.c3;
+  if (c3?.c5) c5SsbStale(c3);
+  if (c3?.c5 && (st.tx || c3.ssbBusy || c3.sending)) { log("the C5 is transmitting: the stream starts after it", "hint"); st.c5resume = true; return; }
+  clearTimeout(st.c5timer); st.c5resume = false;
   const [decim, bits] = $("rate").value.split(",").map(Number);
   const gain = $("gainmode").value === "man" ? Number($("gain").value) : null;
   try {
@@ -454,17 +590,21 @@ function drawAxis(ticks, step, W, v) {
 
 /* ------------------------------------------------------------ presets */
 
-// The 13 cm beacons of beacons.json (IARU Region 1), nearest first from the locator of row ST (by frequency without one).
-// Beacons marked QRT are left out; a beacon last reported years ago shows the year.
+// The band's presets, and its beacons of beacons.json (IARU Region 1), nearest first from the locator of row ST (by frequency
+// without one). Beacons marked QRT are left out; a beacon last reported years ago shows the year.
 fetch("beacons.json").then((r) => r.json()).then((d) => { st.beacons = d.beacons; fillBeacons(); })
   .catch((e) => log("beacons.json: " + e.message, "err"));
+function fillPresets() {
+  $("bandpresets").replaceChildren(...band().presets.map(([v, t]) => Object.assign(document.createElement("option"), { value: v, textContent: t })));
+  fillBeacons();
+}
 function fillBeacons() {
   if (!st.beacons) return;
-  const here = locToLatLon(station().loc), year = new Date().getFullYear();
-  const list = st.beacons.filter((b) => b.status !== "qrt").map((b) => ({ ...b, d: here && distBearing(here, locToLatLon(b.loc)) }));
+  const here = locToLatLon(station().loc), year = new Date().getFullYear(), b0 = band();
+  const list = st.beacons.filter((b) => b.status !== "qrt" && b.mhz >= b0.fMin && b.mhz <= b0.fMax).map((b) => ({ ...b, d: here && distBearing(here, locToLatLon(b.loc)) }));
   list.sort((a, b) => (here ? a.d.km - b.d.km : a.mhz - b.mhz));
   const g = $("beaconopts");
-  g.label = here ? `beacons, nearest to ${station().loc} first` : "beacons (set your locator: nearest first)";
+  g.label = !list.length ? `no ${b0.name} beacons in the list` : here ? `beacons, nearest to ${station().loc} first` : "beacons (set your locator: nearest first)";
   g.replaceChildren(...list.map((b) => {
     const o = document.createElement("option"), f = b.mhz.toFixed(3);
     const old = b.last && Number(b.last.slice(0, 4)) < year - 2 ? ` (last report ${b.last.slice(0, 4)})` : "";
@@ -529,15 +669,20 @@ function haveCall() {
 /* ------------------------------------------------------------ C3 */
 
 function disconnectedC3() {
+  const c5 = st.c3?.c5;
   st.c3 = null;
+  clearTimeout(st.c5timer); st.c5resume = false;
+  if (c5 && st.s3 === c5) disconnectedS3();
   $("c3conn").textContent = "Connect C3"; $("c3info").textContent = "not connected";
   for (const id of ["cwon", "cwoff", "c3set", "dccal", "ptt", "txbtn", "cwsend"]) $(id).disabled = true;
   $("cwsend").classList.remove("on"); $("cwinfo").textContent = "";
   if (st.tx) stopTx();
+  boardUi();
   calHint();
 }
 
 async function closeC3(c3) {
+  if (c3.c5) { await c3.c5.close().catch(() => {}); return; }
   c3.closing = true;
   await c3.reader.cancel().catch(() => {});
   await c3.readDone;
@@ -545,12 +690,27 @@ async function closeC3(c3) {
   await c3.port.close().catch(() => {});
 }
 
+/** A text line from the transmitter (the C3's own port, or the C5's: logged there). */
+function c3Line(c3, l) {
+  c3.lines.push(l);
+  if (c3.lines.length > 200) c3.lines.splice(0, 100);
+  if (l.startsWith("CW ON")) { $("c3info").textContent = l; c3.cfg = parseCwLine(l); applyHint(); }
+  if (l.startsWith("SSB END") || l.startsWith("ERR SSB")) {
+    c3.ssbBusy = false;
+    if (st.tx?.on && st.c3 === c3) { log(`TX: the ${c3.name || "C3"} ended its SSB run (no data for 0.5 s)`, "err"); stopTx(); }
+  }
+  if (/^(CW SENT|CW SEND STOPPED|ERR CW|ERR beacon)/.test(l)) cwSendDone(l);   // ERR CW [INFO] | ...: firmware without SEND
+  if (c3.c5 && /^(OK CW|CW SEND|CW SENT|CW END|TONE)/.test(l)) c3.ssbBusy = false;    // the C5 runs one thing at a time: no SSB now
+  if (c3.c5 && /^(SSB END|ERR|CW SENT|CW SEND STOPPED|CW END|BDC TEST timeout|TONE off)/.test(l)) c5ResumeSoon(300);
+}
+
 /** Opens the C3 on port; checked with "CW", which only reports (INFO would switch a running beacon off). */
 async function connectC3(port) {
   if (st.s3 && port === st.s3.port) throw new Error("this port is the S3's: pick the other one");
+  if (st.c3?.c5 || st.s3?.prof === PROFILES.c5) throw new Error("the C5 is connected: it transmits itself");
   await port.open({ baudRate: 115200 });
   try { await port.setSignals({ dataTerminalReady: true, requestToSend: true }); } catch (e) { /* not supported */ }
-  const c3 = { port, writer: port.writable.getWriter(), reader: port.readable.getReader(), lines: [] };
+  const c3 = { name: "C3", port, writer: port.writable.getWriter(), reader: port.readable.getReader(), lines: [] };
   c3.readDone = (async () => {
     let buf = new Uint8Array(0);
     try {
@@ -572,15 +732,7 @@ async function connectC3(port) {
           p = n + 1;
           if (!raw.every((b) => (b >= 0x20 && b < 0x7f) || b === 0x0d)) continue;
           const l = new TextDecoder().decode(raw).replace(/\r$/, "");
-          if (l) {
-            log("C3: " + l); c3.lines.push(l);
-            if (l.startsWith("CW ON")) { $("c3info").textContent = l; c3.cfg = parseCwLine(l); applyHint(); }
-            if (l.startsWith("SSB END") || l.startsWith("ERR SSB")) {
-              c3.ssbBusy = false;
-              if (st.tx?.on && st.c3 === c3) { log("TX: the C3 ended its SSB run (no data for 0.5 s)", "err"); stopTx(); }
-            }
-            if (/^(CW SENT|CW SEND STOPPED|ERR CW|ERR beacon)/.test(l)) cwSendDone(l);   // ERR CW [INFO] | ...: firmware without SEND
-          }
+          if (l) { log("C3: " + l); c3Line(c3, l); }
         }
         buf = buf.slice(p);
       }
@@ -593,14 +745,22 @@ async function connectC3(port) {
     await closeC3(c3);
     throw new Error("not a C3 with the cw-beacon firmware: pick the other port");
   }
+  if (!st.s3) {                                              // the C5 answers CW as the C3 does: CAPS tells them apart
+    await c3.writer.write(new TextEncoder().encode("CAPS\n"));
+    for (let i = 0; i < 6 && !c3.lines.some((l) => /^(CAPS|ERR)/.test(l)); i++) await new Promise((r) => setTimeout(r, 100));
+    if (c3.lines.some((l) => l.startsWith("CAPS C5NB"))) { await closeC3(c3); return connectC5(port); }
+  }
   st.c3 = c3;
   $("c3conn").textContent = "Disconnect C3";
   for (const id of ["cwon", "cwoff", "c3set", "dccal", "ptt", "txbtn", "cwsend"]) $(id).disabled = false;
+  boardUi();
   calHint();
 }
 
 $("c3conn").onclick = async () => {
   if (st.c3) { await closeC3(st.c3); disconnectedC3(); return; }
+  await bridgeReady;
+  if (bridge?.ports?.c5 && !bridge.ports.c3) { await connectC5(await pickPort("c5")).catch((e) => log("C5: " + e.message, "err")); return; }
   try { await connectC3(await pickPort("c3")); } catch (e) { log("C3: " + e.message, "err"); }
 };
 
@@ -622,7 +782,7 @@ async function probe(port) {
     // an empty line first: it stops a stream left running on an S3, which drops the rest of what arrives meanwhile
     await w.write(new TextEncoder().encode("\n"));
     await new Promise((res) => setTimeout(res, 400));
-    for (let attempt = 0; attempt < 2 && !/CAPS |commands: INFO/.test(text); attempt++) {
+    for (let attempt = 0; attempt < 2 && !/CAPS |commands: INFO/.test(text); attempt++) {   // the C5: "CAPS C5NB ..."
       await w.write(new TextEncoder().encode("CAPS\n"));
       for (let i = 0; i < 12 && !/CAPS |commands: INFO/.test(text); i++) await new Promise((res) => setTimeout(res, 100));
     }
@@ -632,7 +792,7 @@ async function probe(port) {
     r.releaseLock(); w.releaseLock();
     await port.close().catch(() => {});
   }
-  return /CAPS /.test(text) ? "s3" : /commands: INFO/.test(text) ? "c3" : null;
+  return /CAPS C5NB/.test(text) ? "c5" : /CAPS /.test(text) ? "s3" : /commands: INFO/.test(text) ? "c3" : null;
 }
 
 $("autoconn").onclick = async () => {
@@ -640,6 +800,7 @@ $("autoconn").onclick = async () => {
   try {
     await bridgeReady;
     if (bridge) {
+      if (bridge.ports?.c5 && !st.s3 && !st.c3) { await connectC5(await pickPort("c5")).catch((e) => log("C5: " + e.message, "err")); return; }
       if (!st.s3) await connectS3(await pickPort("s3")).catch((e) => log("S3: " + e.message, "err"));
       if (!st.c3) await connectC3(await pickPort("c3")).catch((e) => log("C3: " + e.message, "err"));
       return;
@@ -652,18 +813,19 @@ $("autoconn").onclick = async () => {
         let kind = null;
         try { kind = await probe(p); } catch (e) { log(`port: ${e.message}`, "err"); continue; }
         try {
-          if (kind === "s3" && !st.s3) await connectS3(p);
+          if (kind === "c5" && !st.s3 && !st.c3) await connectC5(p);
+          else if (kind === "s3" && !st.s3) await connectS3(p);
           else if (kind === "c3" && !st.c3) await connectC3(p);
-          else if (!kind) log("a port answered neither as S3 nor as C3");
+          else if (!kind) log("a port answered neither as S3, C3 nor C5");
         } catch (e) { log(`${kind}: ${e.message}`, "err"); }
       }
     };
     await tryPorts((await navigator.serial.getPorts()).filter((p) => p.getInfo().usbVendorId === ESPRESSIF.usbVendorId));
     if (!st.s3 || !st.c3) {
-      log(`still missing: ${[!st.s3 && "S3", !st.c3 && "C3"].filter(Boolean).join(", ")} – allow its port in the dialog (once; Chrome remembers it)`);
+      log(`still missing (or the C5): ${[!st.s3 && "S3", !st.c3 && "C3"].filter(Boolean).join(", ")} – allow its port in the dialog (once; Chrome remembers it)`);
       try { await tryPorts([await navigator.serial.requestPort({ filters: [ESPRESSIF] })]); } catch (e) { /* chooser cancelled */ }
     }
-    log(`auto connect: S3 ${st.s3 ? "connected" : "not found"}, C3 ${st.c3 ? "connected" : "not found"}`, st.s3 && st.c3 ? "ok" : "");
+    log(st.c3?.c5 ? "auto connect: C5 connected" : `auto connect: S3 ${st.s3 ? "connected" : "not found"}, C3 ${st.c3 ? "connected" : "not found"}`, st.s3 && st.c3 ? "ok" : "");
   } finally {
     $("autoconn").disabled = false;
   }
@@ -681,6 +843,8 @@ function ampDbm(amp) {
   return AMP_DBM.at(-1)[1];
 }
 function showAmpDbm() {
+  if (st.c3?.c5) { $("c3dbm").textContent = "(C5: not measured yet)"; $("c3dbmnote").style.display = "none"; return; }
+  $("c3dbmnote").style.display = "";
   const a = Number($("c3amp").value), p = ampDbm(a), mw = 10 ** (p / 10);
   $("c3dbm").textContent = `≈ ${p >= 0 ? "+" : "−"}${Math.abs(p).toFixed(1)} dBm (${mw >= 1 ? mw.toFixed(1) + " mW" : (mw * 1000).toFixed(mw < 0.01 ? 1 : 0) + " µW"})` +
     (a > 150 ? ", compressed" : "");
@@ -689,7 +853,9 @@ $("c3amp").addEventListener("input", showAmpDbm);
 showAmpDbm();
 
 async function c3send(line) {
-  await st.c3.writer.write(new TextEncoder().encode(line + "\n"));
+  const c3 = st.c3;
+  if (c3.c5) await c5Quiet(line);
+  await c3.writer.write(new TextEncoder().encode(line + "\n"));
 }
 // F, AMP and the beacon text of the C3 row go to the C3 with Apply, and before CW ON. The C3 answers every CW command with its
 // settings ("CW ON 0 ... F <kHz> ... AMP n ... TEXT ..."): Apply lights up while the row differs from them.
@@ -816,7 +982,7 @@ function lineLevel(offsetHz) {
 }
 
 $("dccal").onclick = async () => {
-  if (!st.s3 || !st.c3) { log("DC calibration needs both the S3 and the C3 connected", "err"); return; }
+  if (!st.s3 || !st.c3 || st.c3.c5) { log("DC calibration needs both the S3 and the C3 connected", "err"); return; }
   if (st.calRunning || !haveCall()) return;      // BDC TEST transmits the LO leakage
   st.calRunning = true; calHint();
   $("dccal").disabled = true;
@@ -973,7 +1139,7 @@ async function startTx() {
     await c3send(`CW SET F ${c3Fnom()}`); await new Promise((r) => setTimeout(r, 250));
     if (released()) return;
     st.c3.lines.length = 0; st.c3.fill = 0; st.c3.under = 0;
-    st.c3.ssbBusy = true;
+    st.c3.ssbBusy = true; st.c3.ssbAt = performance.now();
     await c3send("SSB ON");
     let ok = null;
     for (let i = 0; i < 30 && !ok; i++) { await new Promise((r) => setTimeout(r, 100)); ok = st.c3.lines.find((l) => /^(OK SSB|ERR)/.test(l)); }
@@ -1024,7 +1190,7 @@ function stopTx() {
   rxAgcRestore();
   $("txbtn").textContent = "TX on"; $("txbtn").classList.remove("on"); $("ptt").classList.remove("on");
   $("txmeter").style.width = "0%"; $("txin").style.width = "0%";
-  log("TX off (the C3 stops 0.5 s after the last data)");
+  log(`TX off (the ${st.c3?.name || "C3"} stops 0.5 s after the last data)`);
 }
 
 $("txbtn").onclick = () => (st.tx ? stopTx() : startTx());
@@ -1084,5 +1250,8 @@ if (new URLSearchParams(location.search).has("demo")) {
   }, 100);
   log("demo: synthetic stream, keyed tone at +1 kHz", "ok");
 }
+
+setBand(store.get("nb.band") === "6" ? "6" : "13", true);
+boardUi();
 
 window.nb = st;                        // for debugging from the console
