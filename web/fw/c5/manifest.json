@@ -1,0 +1,15 @@
+{
+  "name": "NB 13 + 6 cm TRX: ESP32-C5 (c5nb)",
+  "version": "v0.4-9-ge6b4f6b",
+  "new_install_prompt_erase": true,
+  "builds": [
+    {
+      "chipFamily": "ESP32-C5",
+      "parts": [
+        { "path": "bootloader.bin", "offset": 8192 },
+        { "path": "partition-table.bin", "offset": 32768 },
+        { "path": "c5nb.bin", "offset": 65536 }
+      ]
+    }
+  ]
+}
