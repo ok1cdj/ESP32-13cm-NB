@@ -348,6 +348,7 @@ async function startStream() {
 }
 
 async function stopStream() {
+  if (st.rec) recEnd("the stream stopped");
   try { const r = await st.s3.stop(); log(r); } catch (e) { log("stop: " + e.message, "err"); }
   streamUi(!!st.s3?.streaming);
 }
@@ -355,6 +356,7 @@ async function stopStream() {
 function onSamples(iq) {
   st.samples += iq.length / 2;
   if (st.cal) calSamples(iq);
+  if (st.rec) recSamples(iq);
   st.spec?.push(iq);
   if (st.node && st.demod) {
     const a = st.demod.process(iq);
@@ -362,6 +364,56 @@ function onSamples(iq) {
     if (a.length) st.node.port.postMessage(a, [a.buffer]);
   }
 }
+
+/* ------------------------------------------------------------ recording
+ * Record: the stream's samples (I, Q as the page has them: RF up = frequency up, counts) for N seconds into BASE.cf32 and a
+ * BASE.json sidecar as tools/iqs_record.py writes them, downloaded by the browser (a phone: Downloads). BASE = name_n_board_gG,
+ * n counting up in this browser: on a PC, tools/ab_compare.py OUT --report reads OUT_* (a name with "load" for a 50 ohm load:
+ * ok0ea_load), tools/cw_analyze.py one of them. A new centre or a stopped stream ends it early (what came is kept). */
+function recStart() {
+  if (st.rec) { recEnd("stopped"); return; }
+  if (!st.s3?.streaming) { log("Record: start the stream first", "err"); return; }
+  const secs = Math.max(1, Math.min(600, Number($("recsec").value) || 60));
+  const n = Number(store.get("nb.recn") || 0) + 1;
+  store.set("nb.recn", String(n));
+  const board = st.s3.prof.name.toLowerCase(), gain = $("gainmode").value === "man" ? Number($("gain").value) : "auto";
+  const name = ($("recname").value.trim() || "rec").replace(/[^A-Za-z0-9_-]/g, "_");
+  st.rec = { base: `${name}_${n}_${board}_g${gain}`, need: Math.round(secs * st.fs), got: 0, buf: new Float32Array(2 * Math.round(secs * st.fs)),
+             centerHz: st.centerHz, fs: st.fs, board, gain, secs, t0: new Date() };
+  $("rec").textContent = "Stop rec"; $("rec").classList.add("on");
+  log(`Record: ${st.rec.base}, ${secs} s at ${(st.centerHz / 1e6).toFixed(6)} MHz`);
+}
+function recSamples(iq) {
+  const r = st.rec;
+  if (r.centerHz !== st.centerHz || r.fs !== st.fs) { recEnd("the centre changed"); return; }
+  const k = Math.min(iq.length, 2 * (r.need - r.got));
+  r.buf.set(iq.subarray(0, k), 2 * r.got);
+  r.got += k / 2;
+  $("recinfo").textContent = `${(r.got / r.fs).toFixed(0)} / ${r.secs} s`;
+  if (r.got >= r.need) recEnd();
+}
+function recEnd(why) {
+  const r = st.rec;
+  st.rec = null;
+  $("rec").textContent = "Record"; $("rec").classList.remove("on");
+  if (!r?.got) { $("recinfo").textContent = ""; return; }
+  const meta = { board: r.board, fs: r.fs, lo_hz: r.centerHz, decimation: st.s3?.prof === PROFILES.c5 ? 8 : 0, bits: 16, gain: r.gain,
+                 signal_hz: st.listenHz, start_utc: r.t0.toISOString().slice(0, 19) + "+00:00", seconds: r.got / r.fs, samples: r.got,
+                 format: "cf32", firmware: r.board === "c5" ? "c5nb IQS" : "esp-sdr IQS", note: `web page Record${why ? ", ended: " + why : ""}`,
+                 frames: 0, crc_bad: 0, gaps: 0, gap_samples: 0, flagged: 0, locator: station().loc };
+  const save = (data, ext, type) => {
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([data], { type }));
+    a.download = `${r.base}.${ext}`;
+    document.body.append(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+  };
+  save(r.buf.subarray(0, 2 * r.got), "cf32", "application/octet-stream");
+  setTimeout(() => save(JSON.stringify(meta, null, 1), "json", "application/json"), 500);
+  $("recinfo").textContent = `${r.base}: ${(r.got / r.fs).toFixed(1)} s saved` + (why ? ` (${why})` : "");
+  log(`Record: ${r.base}.cf32 + .json, ${(r.got / r.fs).toFixed(1)} s` + (why ? ` (${why})` : ""), "ok");
+}
+$("rec").onclick = recStart;
 
 /* ------------------------------------------------------------ tuning */
 

@@ -120,6 +120,9 @@
     <label>level <div class="meter"><div id="meter"></div></div> <span class="stat" id="level"></span></label>
     <label>zoom <select id="zoom"><option value="1">1×</option><option value="2">2×</option><option value="4" selected>4×</option><option value="8">8×</option><option value="16">16×</option></select></label>
     <label>range <input type="number" id="range" class="w5" value="70"> dB</label>
+    <label title="Saves the stream's I/Q for this many seconds (BASE.cf32 + BASE.json as tools/iqs_record.py; BASE = name_n_board_gGAIN; a name with &quot;load&quot; for a 50 ohm load) for tools/ab_compare.py --report / cw_analyze.py on a PC">rec <input id="recname" class="w8" value="ok0ea" spellcheck="false" style="text-transform:none"> <input type="number" id="recsec" class="w5" value="60"> s</label>
+    <button id="rec">Record</button>
+    <span class="stat" id="recinfo"></span>
   </div>
   <div class="plot">
     <canvas id="spec"></canvas>
