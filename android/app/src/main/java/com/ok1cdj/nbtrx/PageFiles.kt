@@ -11,6 +11,8 @@ import java.net.URL
  * for offline use; else the kept copy; else the one built into the APK (web/ of the repository at build time). So a new
  * page needs no new app; only a change of the bridge does (see [BridgeService.BRIDGE_VERSION]).
  * After a failed fetch the network is not asked again for [RETRY_MS], so an offline page loads at once.
+ * A new install of the app (another lastUpdateTime) drops the kept copy: else an older page from the web would win over the
+ * one the new APK brings (with "Latest page from the web" off the kept copy comes before the built-in one).
  */
 class PageFiles(private val ctx: Context) {
     companion object {
@@ -27,6 +29,15 @@ class PageFiles(private val ctx: Context) {
 
     private val kept = File(ctx.filesDir, "web")
     @Volatile private var failedAt = 0L
+
+    init {
+        val installed = try { ctx.packageManager.getPackageInfo(ctx.packageName, 0).lastUpdateTime.toString() } catch (_: Exception) { "" }
+        val stamp = File(ctx.filesDir, "web.installed")
+        if (stamp.takeIf { it.isFile }?.readText() != installed) {
+            kept.deleteRecursively()
+            stamp.writeText(installed)
+        }
+    }
 
     /** The file's bytes, or null when no source has it. [rel] is relative to the page, without "..". */
     fun get(rel: String): ByteArray? {
