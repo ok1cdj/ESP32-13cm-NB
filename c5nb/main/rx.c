@@ -8,20 +8,20 @@
  * the new base, and that input is filled in from its neighbours.
  *
  * Chain (tools/design_taps.py, hb_taps.h): the sums read at IN_RATE (500 kS/s, a boxcar of 160 ADC samples), a run template taken
- * off: the mean of each place in a run. When the LO is not on a whole MHz (unless the centre is 125 kHz above one), the PLL puts a
- * spur on the next whole MHz, about -86 dBm at the input whatever the gain (2026-12-10: centre 2320.004, LO 2319.879, the spur on
- * 2320.000, 3906 Hz below the centre; ESP32-ATV c5rx shows it too, and none with the LO on a whole MHz). The LO seems to step by 1
- * MHz / 256 = 3906.25 Hz (the spur sat 121093.75 Hz above it, not 121 kHz; to be checked with a generator), so the spur is a
- * multiple of IN_RATE / 128 from the LO and with 256 us runs falls the same way into every run: the template takes it off with the
- * DC (-12 to -54 dBc to a -74 dBm tone; the line 66 to 22 dB over the noise at gain 70). With other run lengths (REARM) it stays.
- * Also from RAWFOLD: the even places of a run carry 1.3 % more DC than the odd ones, which the template takes off too. A signal
- * within about 0.3 Hz of a multiple of IN_RATE / 128 from the centre goes with it. In mode 2 rotated by (-j)^n so that the centre,
- * IN_RATE / 4 above the LO, comes to 0 Hz (the LO leakage and the receiver's 1/f hump go to -IN_RATE / 4), then three halfbands
- * each decimating by 2: 62.5 kS/s. Each stage has slots of its own among the 8 inputs of an output (HB1 odd, HB2 2 mod 4, HB3 4 mod
- * 8, the output into its frame at 0 mod 8), so that no input period holds more than one of them; a byte of CRC and a byte to USB go
- * into most slots. 1 MS/s did not fit (2026-12-08: an estimator read takes 66 cycles, the rest of an input's work about 100, the
- * stages on average 100 more, of 240). The boxcar lets signals at multiples of IN_RATE from the centre in at -26 dB at the band's
- * edge (+-25 kHz), less nearer the centre.
+ * off: the mean of each place in a run (RAWFOLD 2026-12-10: the even places carry 1.3 % more DC than the odd ones). The LO: FREQ
+ * MHz + FOFS kHz, which the PLL rounds down to 1 MHz / 8192 = 122.07 Hz (a generator tone over nine 1 kHz steps). When the LO is
+ * not on a whole MHz the PLL puts a spur on the next one, about -86 dBm at the input whatever the gain, 54 dB over the noise at
+ * gain 50 (ESP32-ATV c5rx shows it too, none with the LO on a whole MHz). Its frequency in the stream is known exactly (the whole
+ * MHz less the PLL's LO and IN_RATE / 4), so when it falls in the band an adaptive canceller at the output takes it off: an NCO on
+ * it, the spur's amplitude and phase estimated over 0.26 s and subtracted (54 to 15 dB over the noise; a signal within about 0.6 Hz
+ * of the whole MHz goes with it). The run template takes the spur off too, but only when it is a multiple of IN_RATE / 128 from the
+ * LO (centre 2320.004: 66 to 22 dB). In mode 2 rotated by (-j)^n so that the centre, IN_RATE / 4 above the LO, comes to 0 Hz (the
+ * LO leakage and the receiver's 1/f hump go to -IN_RATE / 4), then three halfbands each decimating by 2: 62.5 kS/s, and the spur
+ * canceller (above). Each stage has slots of its own among the 8 inputs of an output (HB1 odd, HB2 2 mod 4, HB3 4 mod 8, the output
+ * into its frame at 0 mod 8), so that no input period holds more than one of them; a byte of CRC and a byte to USB go into most
+ * slots. 1 MS/s did not fit (2026-12-08: an estimator read takes 66 cycles, the rest of an input's work about 100, the stages on
+ * average 100 more, of 240). The boxcar lets signals at multiples of IN_RATE from the centre in at -26 dB at the band's edge (+-25
+ * kHz), less nearer the centre.
  *
  * Commands, as ESP-SDR (fw/esp-sdr/docs/iq-stream.md), so that the page and tools/iqs_record.py need only the rate and the LO
  * plan of the C5 (IN_RATE / 4 instead of 4 MHz):
@@ -35,8 +35,9 @@
  *   RAW n             diagnostics: statistics of n raw inputs at IN_RATE (scale of the sums)
  *   RAWFOLD runs      diagnostics: the raw inputs averaged by their place in the estimator run (0: the base read), one line
  *                     "FOLD k I Q" each, for the inputs next to a restart
+ *   NOTCH 0|1         the canceller of the PLL's spur on the whole MHz (see Chain) off / on (default on; RAM only)
  *   REARM n           diagnostics: inputs per estimator run, 16-204 (default REARM_DEFAULT; RAM only). Only 128 (256 us)
- *                     takes the PLL spur off (see Chain)
+ *                     lets the template take the spur off where it is a multiple of IN_RATE / 128 from the LO
  */
 #include <inttypes.h>
 #include <math.h>
@@ -77,6 +78,11 @@
 #define FRAME_HDR 24u
 #define TPL_SHIFT 10                     /* run template: first order per place, 1024 runs = 0.26 s at REARM 128 */
 #define RX_GAIN_DEFAULT 50u
+#define NOTCH_SIN_BITS 10u               /* the spur canceller's sine table: 1024 points (phase error -56 dBc of the spur) */
+#define NOTCH_SIN_N (1u << NOTCH_SIN_BITS)
+#define NOTCH_FRAC 12                    /* its estimate in 1/4096 LSB */
+#define NOTCH_UPD 17                     /* first order, 2^14 outputs = 0.26 s (17 = 15 - NOTCH_FRAC + 14), rounded: a floor's
+                                         * bias held the estimate at about half the spur (2026-12-10: 7 dB off, not 40) */
 
 static uint32_t rx_mhz = 2320, gain = RX_GAIN_DEFAULT, ctrl1, rearm = REARM_DEFAULT;
 static int32_t rx_fofs;                  /* kHz */
@@ -85,6 +91,8 @@ static uint32_t rx_ready_khz;
 static uint8_t *fifo;
 static uint32_t crc_tab[256];
 static int32_t tpl_i[REARM_MAX], tpl_q[REARM_MAX];       /* the run template, << 8 */
+static int16_t notch_sin[NOTCH_SIN_N];                    /* Q15 */
+static bool notch_on = true;
 
 static uint32_t lo_khz(void) { return (uint32_t)((int32_t)(rx_mhz * 1000u) + rx_fofs); }
 
@@ -157,7 +165,8 @@ typedef struct {
 
 static inline int32_t clampv(int32_t v, int32_t lim) { return v < -lim - 1 ? -lim - 1 : v > lim ? lim : v; }
 
-static void __attribute__((noinline)) IRAM_ATTR iqs_loop(uint32_t bits, uint32_t sh, bool rotate, uint32_t end_slots, iqs_stats_t *st) {
+static void __attribute__((noinline)) IRAM_ATTR iqs_loop(uint32_t bits, uint32_t sh, bool rotate, uint32_t end_slots, uint32_t nco_inc,
+                                                        iqs_stats_t *st) {
     const uint32_t bps = bits / 4u, spf = FRAME_PAYLOAD / bps, total = FRAME_HDR + FRAME_PAYLOAD + 4u, M = FIFO_N - 1u;
     const int32_t lim = bits == 16u ? 32767 : 127;
     uint32_t late_max = 0, late = 0, frames = 0, dropped = 0, rearms = 0, seq = 0;
@@ -168,6 +177,8 @@ static void __attribute__((noinline)) IRAM_ATTR iqs_loop(uint32_t bits, uint32_t
     int32_t zi1 = 0, zq1 = 0, zi2 = 0, zq2 = 0;               /* the input before (not yet pushed) and the one before that */
     bool base = true, bad1 = true;
     int32_t oi = 0, oq = 0;                                   /* HB3's output, packed at the next 0 mod 8 */
+    uint32_t nco_ph = 0;                                      /* the spur canceller (nco_inc 0: off): its phase, the spur's */
+    int32_t ai = 0, aq = 0;                                   /* estimate (NOTCH_FRAC) */
     bool out_ready = false;
     /* byte ring: head (written), tail (sent), commit (end of the last whole frame), crc_pos (bytes in the CRC so far) */
     uint32_t head = 0, tail = 0, commit = 0, crc_pos = 0, crc = 0xFFFFFFFFu, chunk = 0;
@@ -247,6 +258,15 @@ static void __attribute__((noinline)) IRAM_ATTR iqs_loop(uint32_t bits, uint32_t
             push(&h3, yi, yq);
         } else if (ph == 4u) {
             HB(h3, 3, oi, oq);
+            if (nco_inc) {                                    /* the PLL's spur on the whole MHz off: e = o - a e^(j phase), */
+                const uint32_t k = nco_ph >> (32u - NOTCH_SIN_BITS);   /* a += e e^(-j phase) / 2^14 */
+                const int32_t c = notch_sin[(k + NOTCH_SIN_N / 4u) & (NOTCH_SIN_N - 1u)], sn = notch_sin[k];
+                nco_ph += nco_inc;
+                oi -= (int32_t)(((int64_t)ai * c - (int64_t)aq * sn + (1ll << (14 + NOTCH_FRAC))) >> (15 + NOTCH_FRAC));
+                oq -= (int32_t)(((int64_t)ai * sn + (int64_t)aq * c + (1ll << (14 + NOTCH_FRAC))) >> (15 + NOTCH_FRAC));
+                ai += (int32_t)(((int64_t)oi * c + (int64_t)oq * sn + (1ll << (NOTCH_UPD - 1))) >> NOTCH_UPD);
+                aq += (int32_t)(((int64_t)oq * c - (int64_t)oi * sn + (1ll << (NOTCH_UPD - 1))) >> NOTCH_UPD);
+            }
             out_ready = s >= 256u;                            /* the chain filled */
         } else if (out_ready) {                               /* ph 0: the output into its frame */
             out_ready = false;
@@ -346,6 +366,17 @@ static void __attribute__((noinline)) IRAM_ATTR iqs_loop(uint32_t bits, uint32_t
     *st = (iqs_stats_t){late_max, late, s, frames, dropped, rearms, idx};
 }
 
+/* The canceller's phase step per output for the PLL's spur on the whole MHz nearest the centre, 0 when there is none in the band
+ * (the LO on a whole MHz) or it is off. The LO is the PLL's: the kHz rounded down to 1 MHz / 8192. */
+static uint32_t notch_inc(bool rotate) {
+    const uint64_t steps = (uint64_t)lo_khz() * 8192u / 1000u;
+    if (!notch_on || steps % 8192u == 0) return 0;
+    const double out = (double)IN_RATE / DECIM, centre = steps * (1e6 / 8192.0) + (rotate ? IN_RATE / 4.0 : 0.0);
+    const double f = floor(centre / 1e6 + 0.5) * 1e6 - centre;
+    if (fabs(f) > 0.45 * out) return 0;
+    return (uint32_t)(int32_t)llround(f / out * 4294967296.0);
+}
+
 static void iqs(char *args) {
     long ms = -1, decim = 0, bits = 0, rate = 0, shift = -1, mode = 2;
     const int na = sscanf(args, "%ld %ld %ld %ld %ld %ld", &ms, &decim, &bits, &rate, &shift, &mode);
@@ -362,7 +393,7 @@ static void iqs(char *args) {
     say("IQS %lu %ld %ld %ld %ld %.3f\r\n", (unsigned long)(IN_RATE / DECIM), decim, bits, shift, mode, lo_khz() / 1000.0);
     led(LED_RX);
     iqs_stats_t st;
-    iqs_loop((uint32_t)bits, (uint32_t)shift, mode == 2, ms ? (uint32_t)((uint64_t)ms * IN_RATE / 1000u) : 0u, &st);
+    iqs_loop((uint32_t)bits, (uint32_t)shift, mode == 2, ms ? (uint32_t)((uint64_t)ms * IN_RATE / 1000u) : 0u, notch_inc(mode == 2), &st);
     led(LED_IDLE);
     esp_rom_delay_us(20000);
     usb_drain();
@@ -475,13 +506,14 @@ void rx_init(void) {
         crc_tab[k] = c;
     }
     fifo = malloc(FIFO_N);
+    for (uint32_t k = 0; k < NOTCH_SIN_N; ++k) notch_sin[k] = (int16_t)lroundf(32767.0f * sinf(6.2831853f * k / NOTCH_SIN_N));
 }
 
 void rx_radio_lost(void) { rx_ready = false; }
 
 void rx_state(void) {
-    say("ST RX LO %.3f MHz (FREQ %lu FOFS %ld) gain %lu ready %u\r\n", lo_khz() / 1000.0, (unsigned long)rx_mhz, (long)rx_fofs,
-        (unsigned long)gain, (unsigned)rx_ready);
+    say("ST RX LO %.3f MHz (FREQ %lu FOFS %ld) gain %lu ready %u notch %u\r\n", lo_khz() / 1000.0, (unsigned long)rx_mhz, (long)rx_fofs,
+        (unsigned long)gain, (unsigned)rx_ready, (unsigned)notch_on);
 }
 
 static bool word_is(const char *line, const char *w) {
@@ -540,6 +572,11 @@ bool rx_command(char *line) {
     if (word_is(line, "IQS")) { iqs(line + 3); return true; }
     if (word_is(line, "RAW")) { raw((uint32_t)strtoul(line + 3, NULL, 10)); return true; }
     if (word_is(line, "RAWFOLD")) { rawfold((uint32_t)strtoul(line + 7, NULL, 10)); return true; }
+    if (word_is(line, "NOTCH")) {
+        notch_on = strtol(line + 5, NULL, 10) != 0;
+        say("OK NOTCH %u\r\n", (unsigned)notch_on);
+        return true;
+    }
     if (word_is(line, "REARM")) {
         const unsigned long r = strtoul(line + 5, NULL, 10);
         if (r < 16u || r > REARM_MAX) { say("ERR REARM 16-%lu\r\n", (unsigned long)REARM_MAX); return true; }

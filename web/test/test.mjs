@@ -15,8 +15,9 @@ check(Math.abs(pllActual(2320029602) - 2320029602) < 458, "pllActual within one 
 // the C5 (c5nb): LO 125 kHz below the centre, kHz steps, 6 cm too
 {
   const c = tuning(2320.05e6, PROFILES.c5), d = tuning(5760.05e6, PROFILES.c5);
-  check(c.mhz === 2319 && c.fofsKhz === 925 && c.centerHz === 2320.05e6, `C5 tuning 2320.05 MHz -> FREQ ${c.mhz} FOFS ${c.fofsKhz}, centre ${c.centerHz}`);
-  check(d.mhz === 5759 && d.fofsKhz === 925 && d.centerHz === 5760.05e6, `C5 tuning 5760.05 MHz -> FREQ ${d.mhz} FOFS ${d.fofsKhz}, centre ${d.centerHz}`);
+  // the C5's PLL rounds the LO down to 1 MHz / 8192: 2319.925 MHz is 19004825.6 steps, so 0.6 step = 73.24 Hz below
+  check(c.mhz === 2319 && c.fofsKhz === 925 && Math.abs(c.centerHz - (2320.05e6 - 73.2421875)) < 1e-3, `C5 tuning 2320.05 MHz -> FREQ ${c.mhz} FOFS ${c.fofsKhz}, centre ${c.centerHz}`);
+  check(d.mhz === 5759 && d.fofsKhz === 925 && Math.abs(d.centerHz - (5760.05e6 - 73.2421875)) < 1e-3, `C5 tuning 5760.05 MHz -> FREQ ${d.mhz} FOFS ${d.fofsKhz}, centre ${d.centerHz}`);
 }
 // the C5's SSB fill reports (0xB7 fill_lo fill_hi underruns) between its text lines, also split over chunks
 {

@@ -14,7 +14,8 @@ below the centre, so the receiver's own LO leakage and its hump at 0 Hz IF are 4
 FOFS adds kHz; the PLL then rounds the LO down to its step of 30 MHz / 65536 = 457.76 Hz (the same as the C3), and the centre in
 the sidecar includes that, so on the shared TCXO frequencies come out exact. The samples are conjugated (RF up = frequency up).
 The C5 (c5nb) reads its IQ estimator at 500 kS/s: its LO sits 125 kHz (fs/4) below the centre, FOFS / FREQ as on the S3, kHz steps
-(whether its PLL lands exactly on the kHz is still to be measured: PLL_STEP 1 kHz assumed); decimation 8 only.
+that the PLL rounds down to 1 MHz / 8192 = 122.07 Hz (2026-12-10, a generator tone and the PLL's spur on the whole MHz both moved
+by that saw-tooth over nine 1 kHz steps); decimation 8 only.
 Every frame carries a sample index and a CRC32: lost or damaged frames are counted and reported, and the gaps are filled with
 zeros so that the time base stays right.
 Protocol: fw/esp-sdr/docs/iq-stream.md (ESP-SDR is GPL-3.0-or-later; this client is written from the protocol description).
@@ -36,7 +37,7 @@ from nbports import RX_PORT, tty_release  # noqa: E402
 
 BOARDS = {                       # input rate of the stream's filter (mode 2: the LO fs/4 below the centre), PLL step, decimations
     "s3": {"ring_hz": 16e6, "pll_step": 30e6 / 65536, "decims": (64, 128, 256, 512, 1024), "decim": 256, "firmware": "esp-sdr IQS"},
-    "c5": {"ring_hz": 500e3, "pll_step": 1e3, "decims": (8,), "decim": 8, "firmware": "c5nb IQS"},
+    "c5": {"ring_hz": 500e3, "pll_step": 1e6 / 8192, "decims": (8,), "decim": 8, "firmware": "c5nb IQS"},
 }
 
 
