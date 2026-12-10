@@ -122,7 +122,7 @@ static void handle(char *line) {
             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
     } else {
         host_hold = hold;                            /* e.g. a modem probe: the beacon is not stopped for good */
-        say("ERR commands: INFO CAPS ST ANT LED HEAP | FREQ FOFS GAIN IQS RAW | CW SSB BDC TONE SCALE PA OFF\r\n");
+        say("ERR commands: INFO CAPS ST ANT LED HEAP | FREQ FOFS GAIN IQS RAW RAWFOLD REARM | CW SSB BDC TONE SCALE PA OFF\r\n");
     }
 }
 

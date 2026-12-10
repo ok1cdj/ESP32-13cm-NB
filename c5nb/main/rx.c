@@ -7,13 +7,17 @@
  * ADC samples in between. A run ends after 409.6 us, so it is restarted every REARM inputs; the read after a restart only takes
  * the new base, and that input is filled in from its neighbours.
  *
- * Chain (tools/design_taps.py, hb_taps.h): the sums read at IN_RATE (500 kS/s, a boxcar of 160 ADC samples), a running DC
- * estimate taken off, in mode 2 rotated by (-j)^n so that the centre, IN_RATE / 4 above the LO, comes to 0 Hz (the LO leakage and
- * the receiver's 1/f hump go to -IN_RATE / 4), then three halfbands each decimating by 2: 62.5 kS/s. Each stage has slots of its
- * own among the 8 inputs of an output (HB1 odd, HB2 2 mod 4, HB3 4 mod 8, the output into its frame at 0 mod 8), so that no input
- * period holds more than one of them; a byte of CRC and a byte to USB go into most slots. 1 MS/s did not fit (2026-12-08: an
- * estimator read takes 66 cycles, the rest of an input's work about 100, the stages on average 100 more, of 240). The boxcar lets
- * signals at multiples of IN_RATE from the centre in at -26 dB at the band's edge (+-25 kHz), less nearer the centre.
+ * Chain (tools/design_taps.py, hb_taps.h): the sums read at IN_RATE (500 kS/s, a boxcar of 160 ADC samples), a running DC template
+ * taken off: the mean of each place in a run (RAWFOLD 2026-12-10: besides the DC, the inputs of every run carry the same pattern,
+ * mostly 31 cycles per 128 inputs, 100 at gain 50 and 800 at gain 70, and the even places 1.3 % more DC than the odd ones; with one
+ * DC estimate this came out as a line 3906 Hz below the centre and others at multiples of IN_RATE / REARM. A signal within about
+ * 0.3 Hz of such a multiple is taken off with it), in mode 2 rotated by (-j)^n so that the centre, IN_RATE / 4 above the LO, comes
+ * to 0 Hz (the LO leakage and the receiver's 1/f hump go to -IN_RATE / 4), then three halfbands each decimating by 2: 62.5 kS/s.
+ * Each stage has slots of its own among the 8 inputs of an output (HB1 odd, HB2 2 mod 4, HB3 4 mod 8, the output into its frame at
+ * 0 mod 8), so that no input period holds more than one of them; a byte of CRC and a byte to USB go into most slots. 1 MS/s did not
+ * fit (2026-12-08: an estimator read takes 66 cycles, the rest of an input's work about 100, the stages on average 100 more, of
+ * 240). The boxcar lets signals at multiples of IN_RATE from the centre in at -26 dB at the band's edge (+-25 kHz), less nearer the
+ * centre.
  *
  * Commands, as ESP-SDR (fw/esp-sdr/docs/iq-stream.md), so that the page and tools/iqs_record.py need only the rate and the LO
  * plan of the C5 (IN_RATE / 4 instead of 4 MHz):
@@ -25,6 +29,9 @@
  *                     then frames "IQS1" (24-byte header, I Q interleaved, Q inverted as on the S3: LO - RF, CRC32), until any
  *                     byte from the host or ms (0: no limit), then "IQSEND ...".
  *   RAW n             diagnostics: statistics of n raw inputs at IN_RATE (scale of the sums)
+ *   RAWFOLD runs      diagnostics: the raw inputs averaged by their place in the estimator run (0: the base read), one line
+ *                     "FOLD k I Q" each, for the inputs next to a restart
+ *   REARM n           diagnostics: inputs per estimator run, 16-204 (default REARM_DEFAULT; RAM only)
  */
 #include <inttypes.h>
 #include <math.h>
@@ -56,21 +63,23 @@
 
 #define IN_RATE 500000u                  /* estimator reads per second: 480 CPU cycles each */
 #define SLOT (CPU_HZ / IN_RATE)
-#define REARM 128u                       /* inputs per estimator run (256 us of its 409.6 us) */
+#define REARM_DEFAULT 128u               /* inputs per estimator run (256 us of its 409.6 us) */
+#define REARM_MAX 204u                   /* 408 us: a run ends after 409.6 us */
 #define DECIM 8u
 #define HIST 32u                         /* stage history rings, mirrored: a window is contiguous */
 #define FIFO_N 16384u                    /* output byte ring (power of two) */
 #define FRAME_PAYLOAD 1024u              /* bytes of samples per frame */
 #define FRAME_HDR 24u
-#define DC_SHIFT 14                      /* DC estimate: first order, 16 ms */
+#define TPL_SHIFT 10                     /* run template: first order per place, 1024 runs = 0.26 s at REARM 128 */
 #define RX_GAIN_DEFAULT 50u
 
-static uint32_t rx_mhz = 2320, gain = RX_GAIN_DEFAULT, ctrl1;
+static uint32_t rx_mhz = 2320, gain = RX_GAIN_DEFAULT, ctrl1, rearm = REARM_DEFAULT;
 static int32_t rx_fofs;                  /* kHz */
 static bool rx_ready;
 static uint32_t rx_ready_khz;
 static uint8_t *fifo;
 static uint32_t crc_tab[256];
+static int32_t tpl_i[REARM_MAX], tpl_q[REARM_MAX];       /* the run template, << 8 */
 
 static uint32_t lo_khz(void) { return (uint32_t)((int32_t)(rx_mhz * 1000u) + rx_fofs); }
 
@@ -148,8 +157,9 @@ static void __attribute__((noinline)) IRAM_ATTR iqs_loop(uint32_t bits, uint32_t
     const int32_t lim = bits == 16u ? 32767 : 127;
     uint32_t late_max = 0, late = 0, frames = 0, dropped = 0, rearms = 0, seq = 0;
     uint64_t idx = 0;                                         /* output sample index */
-    uint32_t left = REARM, s = 0, n = 0;                      /* s: slot; n: input count (rotation) */
-    int32_t pi = 0, pq = 0, dci = 0, dcq = 0;
+    uint32_t left = rearm, s = 0, n = 0;                      /* s: slot; n: input count (rotation) */
+    int32_t pi = 0, pq = 0;
+    uint32_t tsh = 0;                                         /* the template's shift: log2 of the runs so far, up to TPL_SHIFT */
     int32_t zi1 = 0, zq1 = 0, zi2 = 0, zq2 = 0;               /* the input before (not yet pushed) and the one before that */
     bool base = true, bad1 = true;
     int32_t oi = 0, oq = 0;                                   /* HB3's output, packed at the next 0 mod 8 */
@@ -158,6 +168,8 @@ static void __attribute__((noinline)) IRAM_ATTR iqs_loop(uint32_t bits, uint32_t
     uint32_t head = 0, tail = 0, commit = 0, crc_pos = 0, crc = 0xFFFFFFFFu, chunk = 0;
     uint32_t frame_n = 0, frame_end = 0, skip = 0;            /* samples in the open frame; skip: samples of a dropped frame */
     bool open = false, crc_due = false, drop_flag = false;
+    memset(tpl_i, 0, sizeof(tpl_i));
+    memset(tpl_q, 0, sizeof(tpl_q));
     memset(&h1, 0, sizeof(h1));
     memset(&h2, 0, sizeof(h2));
     memset(&h3, 0, sizeof(h3));
@@ -183,19 +195,20 @@ static void __attribute__((noinline)) IRAM_ATTR iqs_loop(uint32_t bits, uint32_t
         pi = si;
         pq = sq;
         const bool bad = base;                                /* the first read of a run: only its base */
+        const uint32_t k = rearm - left;                      /* its place in the run */
         base = false;
         if (--left == 0) {
             iqe_start();
             base = true;
-            left = REARM;
-            ++rearms;
+            left = rearm;
+            if (++rearms + 1u >= (2u << tsh) && tsh < TPL_SHIFT) ++tsh;   /* a mean of the runs so far, then first order */
         }
         if (!bad) {
-            dci += ((vi << 8) - dci) >> DC_SHIFT;
-            dcq += ((vq << 8) - dcq) >> DC_SHIFT;
+            tpl_i[k] += ((vi << 8) - tpl_i[k]) >> tsh;
+            tpl_q[k] += ((vq << 8) - tpl_q[k]) >> tsh;
         }
-        vi -= dci >> 8;
-        vq -= dcq >> 8;
+        vi -= tpl_i[k] >> 8;
+        vq -= tpl_q[k] >> 8;
         int32_t zi = vi, zq = vq;                             /* times (-j)^n: the centre IN_RATE / 4 above the LO to 0 Hz */
         if (rotate) {
             switch (n & 3u) {
@@ -362,7 +375,7 @@ static void iqs(char *args) {
 
 /* RAW n: n inputs at IN_RATE (base reads left out): min, max, mean, rms of I and Q - the scale of the sums for the chain */
 static void __attribute__((noinline)) IRAM_ATTR raw_loop(uint32_t n, int32_t *mn, int32_t *mx, int64_t *sum, uint64_t *sq2) {
-    uint32_t left = REARM;
+    uint32_t left = rearm;
     int32_t pi = 0, pq = 0;
     bool base = true;
     const unsigned irq = portSET_INTERRUPT_MASK_FROM_ISR();
@@ -387,10 +400,48 @@ static void __attribute__((noinline)) IRAM_ATTR raw_loop(uint32_t n, int32_t *mn
         if (--left == 0) {
             iqe_start();
             base = true;
-            left = REARM;
+            left = rearm;
         }
     }
     portCLEAR_INTERRUPT_MASK_FROM_ISR(irq);
+}
+
+/* RAWFOLD: the sums of the raw inputs by their place k in the run (0: the base read); the first run is left out */
+static void __attribute__((noinline)) IRAM_ATTR fold_loop(uint32_t runs, int64_t *fi, int64_t *fq) {
+    int32_t pi = 0, pq = 0;
+    const unsigned irq = portSET_INTERRUPT_MASK_FROM_ISR();
+    iqe_start();
+    uint32_t t = esp_cpu_get_cycle_count() + SLOT;
+    for (uint32_t r = 0; r <= runs; ++r)
+        for (uint32_t k = 0; k < rearm; ++k) {
+            while ((int32_t)(esp_cpu_get_cycle_count() - t) < 0) {}
+            t += SLOT;
+            int32_t si, sq;
+            iqe_read(&si, &sq);
+            if (r) {
+                fi[k] += si - pi;
+                fq[k] += sq - pq;
+            }
+            pi = si;
+            pq = sq;
+            if (k == rearm - 1u) iqe_start();
+        }
+    portCLEAR_INTERRUPT_MASK_FROM_ISR(irq);
+}
+
+static void rawfold(uint32_t runs) {
+    if (runs < 10u || runs > 50000u) { say("ERR RAWFOLD runs (10-50000)\r\n"); return; }
+    if (!rx_ready || rx_ready_khz != lo_khz()) rx_prepare();
+    force_rx_gain(1, gain, 0);
+    int64_t *f = calloc(2u * REARM_MAX, sizeof(int64_t));
+    if (!f) { say("ERR RAWFOLD no memory\r\n"); return; }
+    fold_loop(runs, f, f + REARM_MAX);
+    say("RAWFOLD LO %.3f MHz gain %lu runs %lu of %lu inputs at %lu S/s\r\n", lo_khz() / 1000.0, (unsigned long)gain,
+        (unsigned long)runs, (unsigned long)rearm, (unsigned long)IN_RATE);
+    for (uint32_t k = 0; k < rearm; ++k)
+        say("FOLD %lu %.2f %.2f\r\n", (unsigned long)k, (double)f[k] / runs, (double)f[REARM_MAX + k] / runs);
+    say("RAWFOLD END\r\n");
+    free(f);
 }
 
 static void raw(uint32_t n) {
@@ -401,7 +452,7 @@ static void raw(uint32_t n) {
     int64_t sum[2] = {0};
     uint64_t sq2[2] = {0};
     raw_loop(n, mn, mx, sum, sq2);
-    const double m = (double)n * (REARM - 1u) / REARM;        /* about: base reads left out */
+    const double m = (double)n * (rearm - 1u) / rearm;        /* about: base reads left out */
     for (int j = 0; j < 2; ++j) {
         const double mean = sum[j] / m, rms = sqrt(sq2[j] / m - mean * mean);
         say("RAW %c min %ld max %ld mean %.1f rms %.1f\r\n", j ? 'Q' : 'I', (long)mn[j], (long)mx[j], mean, rms);
@@ -483,6 +534,14 @@ bool rx_command(char *line) {
     }
     if (word_is(line, "IQS")) { iqs(line + 3); return true; }
     if (word_is(line, "RAW")) { raw((uint32_t)strtoul(line + 3, NULL, 10)); return true; }
+    if (word_is(line, "RAWFOLD")) { rawfold((uint32_t)strtoul(line + 7, NULL, 10)); return true; }
+    if (word_is(line, "REARM")) {
+        const unsigned long r = strtoul(line + 5, NULL, 10);
+        if (r < 16u || r > REARM_MAX) { say("ERR REARM 16-%lu\r\n", (unsigned long)REARM_MAX); return true; }
+        rearm = (uint32_t)r;
+        say("OK REARM %lu (%.2f Hz)\r\n", r, (double)IN_RATE / r);
+        return true;
+    }
     if (word_is(line, "T")) { say("ERR T: no retune in a stream on the C5 (stop, FREQ / FOFS, IQS)\r\n"); return true; }
     return false;
 }
