@@ -7,17 +7,19 @@
  * ADC samples in between. A run ends after 409.6 us, so it is restarted every REARM inputs; the read after a restart only takes
  * the new base, and that input is filled in from its neighbours.
  *
- * Chain (tools/design_taps.py, hb_taps.h): the sums read at IN_RATE (500 kS/s, a boxcar of 160 ADC samples), a running DC template
- * taken off: the mean of each place in a run (RAWFOLD 2026-12-10: besides the DC, the inputs of every run carry the same pattern,
- * mostly 31 cycles per 128 inputs, 100 at gain 50 and 800 at gain 70, and the even places 1.3 % more DC than the odd ones; with one
- * DC estimate this came out as a line 3906 Hz below the centre and others at multiples of IN_RATE / REARM. A signal within about
- * 0.3 Hz of such a multiple is taken off with it), in mode 2 rotated by (-j)^n so that the centre, IN_RATE / 4 above the LO, comes
- * to 0 Hz (the LO leakage and the receiver's 1/f hump go to -IN_RATE / 4), then three halfbands each decimating by 2: 62.5 kS/s.
- * Each stage has slots of its own among the 8 inputs of an output (HB1 odd, HB2 2 mod 4, HB3 4 mod 8, the output into its frame at
- * 0 mod 8), so that no input period holds more than one of them; a byte of CRC and a byte to USB go into most slots. 1 MS/s did not
- * fit (2026-12-08: an estimator read takes 66 cycles, the rest of an input's work about 100, the stages on average 100 more, of
- * 240). The boxcar lets signals at multiples of IN_RATE from the centre in at -26 dB at the band's edge (+-25 kHz), less nearer the
- * centre.
+ * Chain (tools/design_taps.py, hb_taps.h): the sums read at IN_RATE (500 kS/s, a boxcar of 160 ADC samples), a run template taken
+ * off: the mean of each place in a run. The receiver has a steady tone 121093.75 Hz above the LO (31 x IN_RATE / 128, about -86 dBm
+ * at the input whatever the gain, its offset from the LO the same at any LO; a weaker one at 136718.75 Hz, 35 x), 3906 Hz below the
+ * centre; with 256 us runs it falls the same way into every run, so the template takes it off with the DC (2026-12-10: -12 to -54
+ * dBc to a -74 dBm tone, the line 66 to 22 dB over the noise at gain 70). With other run lengths (REARM) it stays. Also from
+ * RAWFOLD: the even places of a run carry 1.3 % more DC than the odd ones, which the template takes off too. A signal within about
+ * 0.3 Hz of a multiple of IN_RATE / 128 from the centre goes with it. In mode 2 rotated by (-j)^n so that the centre, IN_RATE / 4
+ * above the LO, comes to 0 Hz (the LO leakage and the receiver's 1/f hump go to -IN_RATE / 4), then three halfbands each decimating
+ * by 2: 62.5 kS/s. Each stage has slots of its own among the 8 inputs of an output (HB1 odd, HB2 2 mod 4, HB3 4 mod 8, the output
+ * into its frame at 0 mod 8), so that no input period holds more than one of them; a byte of CRC and a byte to USB go into most
+ * slots. 1 MS/s did not fit (2026-12-08: an estimator read takes 66 cycles, the rest of an input's work about 100, the stages on
+ * average 100 more, of 240). The boxcar lets signals at multiples of IN_RATE from the centre in at -26 dB at the band's edge (+-25
+ * kHz), less nearer the centre.
  *
  * Commands, as ESP-SDR (fw/esp-sdr/docs/iq-stream.md), so that the page and tools/iqs_record.py need only the rate and the LO
  * plan of the C5 (IN_RATE / 4 instead of 4 MHz):
@@ -31,7 +33,8 @@
  *   RAW n             diagnostics: statistics of n raw inputs at IN_RATE (scale of the sums)
  *   RAWFOLD runs      diagnostics: the raw inputs averaged by their place in the estimator run (0: the base read), one line
  *                     "FOLD k I Q" each, for the inputs next to a restart
- *   REARM n           diagnostics: inputs per estimator run, 16-204 (default REARM_DEFAULT; RAM only)
+ *   REARM n           diagnostics: inputs per estimator run, 16-204 (default REARM_DEFAULT; RAM only). Only 128 (256 us)
+ *                     takes the tone 121 kHz above the LO off (see Chain)
  */
 #include <inttypes.h>
 #include <math.h>
@@ -63,7 +66,7 @@
 
 #define IN_RATE 500000u                  /* estimator reads per second: 480 CPU cycles each */
 #define SLOT (CPU_HZ / IN_RATE)
-#define REARM_DEFAULT 128u               /* inputs per estimator run (256 us of its 409.6 us) */
+#define REARM_DEFAULT 128u               /* inputs per estimator run (256 us of its 409.6 us): keep, the template needs it */
 #define REARM_MAX 204u                   /* 408 us: a run ends after 409.6 us */
 #define DECIM 8u
 #define HIST 32u                         /* stage history rings, mirrored: a window is contiguous */
