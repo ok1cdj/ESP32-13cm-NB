@@ -14,6 +14,7 @@ version that was current when they came out.
 - **ESP32-C5 on 13 cm and 6 cm:** one board receives and transmits on both bands (half duplex, firmware `c5nb`). One
   **Connect** button finds the C5, or the S3 and the C3; **band** 13 / 6 cm with each band's beacons (e.g. OK0EA 5760.0275);
   **Flash C5** in the firmware row.
+- **Gain with ▼ ▲ buttons**, on a phone too (1 step a tap, held = repeats); a change of gain ends a running recording.
 - **Tuning by dragging:** drag the spectrum or the waterfall sideways and the listen frequency stays in the middle, as on a
   WebSDR; the waterfall's history moves with it. A tap still tunes to the tapped place.
 - **Speech processor COMP** 0–15 dB (envelope clipper, about +5 / +8 dB talk power at 6 / 12 dB), with an input meter and a

@@ -330,9 +330,16 @@ navigator.serial?.addEventListener("disconnect", (e) => {
 });
 
 // The gain can only be set between runs: a running stream is stopped and started again with it (a short dropout).
-async function applyGain() {
+// Taps on ▼ ▲ in a row make one restart, and a restart never overlaps the one before it.
+let gainTimer = null, gainRun = Promise.resolve();
+function applyGain() {
   $("gain").disabled = $("gainmode").value !== "man";
+  clearTimeout(gainTimer);
+  gainTimer = setTimeout(() => { gainRun = gainRun.then(restartWithGain); }, 300);
+}
+async function restartWithGain() {
   if (!st.s3?.streaming || st.calRunning) return;
+  if (st.rec) recEnd("the gain changed");                    // its name and .json hold one gain
   await startStream();
   log(`gain ${$("gainmode").value === "man" ? "manual " + $("gain").value : "AGC"} (stream restarted)`);
 }
@@ -1157,6 +1164,7 @@ function stepper(id, dec) {
 stepper("center", 3);
 stepper("c3f", 3);
 stepper("c3amp");
+stepper("gain");
 /** AMP, F and NCO to the transmitter ahead of a transmission (FT8web's dial), so that its start is only SSB ON; after
  *  300 ms without a change, not while it transmits, not to the C5 (a command stops its receiver). */
 function c3Prepare() {
