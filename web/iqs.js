@@ -8,15 +8,16 @@ export const RING_HZ = 16e6;
 export const PLL_STEP = 30e6 / 65536;          // the PLL rounds the LO down to this step (as the C3 does)
 /** The receivers: the rate the stream's filter starts from (mode 2: the LO ringHz / 4 below the centre), the PLL's step, the
  *  decimations the firmware takes. The C5 reads its IQ estimator at 500 kS/s and takes kHz, which its PLL rounds down to
- *  1 MHz / 8192 = 122.07 Hz (measured 2026-12-10). */
+ *  1 MHz / 8192 = 122.07 Hz on 13 cm (measured 2026-12-10) and 9 MHz / 32768 = 274.66 Hz on 6 cm (pllStep5, 2027-01-01). */
 export const PROFILES = {
   s3: { name: "S3", ringHz: RING_HZ, pllStep: PLL_STEP, decims: [64, 128, 256, 512, 1024], gainMax: 82 },
-  c5: { name: "C5", ringHz: 500e3, pllStep: 1e6 / 8192, decims: [8], gainMax: 89 },
+  c5: { name: "C5", ringHz: 500e3, pllStep: 1e6 / 8192, pllStep5: 9e6 / 32768, decims: [8], gainMax: 89 },
 };
 
 /** The frequency the PLL settles on for a request of fHz. */
 export function pllActual(fHz, prof = PROFILES.s3) {
-  return Math.floor(fHz / prof.pllStep + 1e-9) * prof.pllStep;
+  const step = fHz >= 5e9 && prof.pllStep5 || prof.pllStep;
+  return Math.floor(fHz / step + 1e-9) * step;
 }
 
 /** Tuning for a centre frequency: mode 2 (fs/4 rotation) with the LO ringHz / 4 below (S3: 4 MHz, C5: 125 kHz), in whole kHz. */

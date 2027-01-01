@@ -8,8 +8,9 @@
  * the new base, and that input is filled in from its neighbours.
  *
  * Chain (tools/design_taps.py, hb_taps.h): the sums read at IN_RATE (500 kS/s, a boxcar of 160 ADC samples). The LO: FREQ MHz +
- * FOFS kHz, which the PLL rounds down to 1 MHz / 8192 = 122.07 Hz (a generator tone over nine 1 kHz steps). The C5 has spurs of
- * its own at fixed frequencies (spur_hz; 2026-12-15, 50R on the input): 2320.000, about -86 dBm at the input; 5760.00003, with a
+ * FOFS kHz, which the PLL rounds down to 1 MHz / 8192 = 122.07 Hz on 13 cm (a generator tone over nine 1 kHz steps),
+ * 9 MHz / 32768 = 274.66 Hz on 6 cm (lo_pll). The C5 has spurs of
+ * its own at fixed frequencies (spur_hz; 2026-12-15, 50R on the input): 2320.000, about -86 dBm at the input; 5760.000, with a
  * skirt of +-50 Hz; none at 2331.000, a weak one at 2400.000 - not one on every whole MHz as thought on 2026-12-10. Within
  * SPUR_RANGE of the LO the spur comes into the inputs (folded by IN_RATE), and the base read filled in from its neighbours (below)
  * chops it every run: a comb of lines IN_RATE / REARM apart on the spur's frequency over the whole band (3906.25 Hz, about 16 dB
@@ -91,8 +92,8 @@
                                          * frame) put lines 244 Hz apart round the spur */
 #define SPUR_RANGE 5e6                   /* Hz: a spur this near the LO is taken off (none seen 10.8 MHz away) */
 
-/* the C5's spurs, Hz in its own frame (the PLL's LO as below); 5760: 1 MHz / 32768 above, at two LOs 23 kHz apart */
-static const double spur_hz[] = {2320e6, 5760e6 + 1e6 / 32768.0};
+/* the C5's spurs, Hz in its own frame (the PLL's LO as in lo_pll) */
+static const double spur_hz[] = {2320e6, 5760e6};
 
 static uint32_t rx_mhz = 2320, gain = RX_GAIN_DEFAULT, ctrl1, rearm = REARM_DEFAULT;
 static int32_t rx_fofs;                  /* kHz */
@@ -105,6 +106,14 @@ static int16_t notch_sin[NOTCH_SIN_N];                    /* Q14 */
 static bool notch_on = true;
 
 static uint32_t lo_khz(void) { return (uint32_t)((int32_t)(rx_mhz * 1000u) + rx_fofs); }
+
+/* The LO the PLL settles on, Hz: the kHz rounded down to its step, 4 / 32768 MHz = 122.07 Hz on 13 cm and 9 / 32768 MHz =
+ * 274.66 Hz on 6 cm (2027-01-01: with it the spur is on 5760.000000 at five LOs of 5759.855-5759.903, two boards, to 0.1 Hz;
+ * with 122.07 Hz it seemed to move by 0-183 Hz). tools/c5_pll.py measures it. */
+static double lo_pll(void) {
+    const uint32_t n = rx_mhz >= 5000u ? 9u : 4u;
+    return (double)((uint64_t)lo_khz() * 32768u / (n * 1000u) * n) * (1e6 / 32768.0);
+}
 
 static void rx_prepare(void) {
     const uint32_t lo = lo_khz(), mhz = lo / 1000, khz = lo % 1000;
@@ -389,9 +398,9 @@ static void __attribute__((noinline)) IRAM_ATTR iqs_loop(uint32_t bits, uint32_t
 }
 
 /* The canceller's phase step per input for the C5's spur within SPUR_RANGE of the LO (folded by IN_RATE: the step wraps), 0 when
- * there is none or it is off. The LO is the PLL's: the kHz rounded down to 1 MHz / 8192. */
+ * there is none or it is off. */
 static uint32_t spur_inc(void) {
-    const double lo = (double)((uint64_t)lo_khz() * 8192u / 1000u) * (1e6 / 8192.0);
+    const double lo = lo_pll();
     if (!notch_on) return 0;
     for (size_t k = 0; k < sizeof(spur_hz) / sizeof(spur_hz[0]); ++k) {
         const double f = spur_hz[k] - lo;

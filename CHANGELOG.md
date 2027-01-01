@@ -15,6 +15,8 @@ version that was current when they came out.
   **Connect** button finds the C5, or the S3 and the C3; **band** 13 / 6 cm with each band's beacons (e.g. OK0EA 5760.0275);
   **Flash C5** in the firmware row.
 - **Gain with ▼ ▲ buttons**, on a phone too (1 step a tap, held = repeats); a change of gain ends a running recording.
+- **6 cm frequencies corrected** by up to 244 Hz: the C5's PLL step there is 274.66 Hz, not 122.07 Hz. The firmware's canceller of the
+  spur on 5760.000 MHz uses it too (it missed by up to 214 Hz): flash the C5 again.
 - **Tuning by dragging:** drag the spectrum or the waterfall sideways and the listen frequency stays in the middle, as on a
   WebSDR; the waterfall's history moves with it. A tap still tunes to the tapped place.
 - **Speech processor COMP** 0–15 dB (envelope clipper, about +5 / +8 dB talk power at 6 / 12 dB), with an input meter and a

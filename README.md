@@ -117,7 +117,8 @@ speaks the C3's transmit commands and the S3's IQS stream, so the page drives it
 it takes both the RX and the TX rows, and the **band** selector switches between 13 cm and 6 cm (with each band's beacons, e.g. OK0EA 2320.804 and 5760.0275).
 
 - **Receive**: 62.5 kS/s I/Q (IQ estimator at 500 kS/s, three halfbands), manual gain 0–89 (no AGC yet). The PLL rounds the
-  LO down to 1 MHz / 8192 = 122.07 Hz; the page and `tools/iqs_record.py` compute it. The C5's own spurs at 2320.000 and
+  LO down to 1 MHz / 8192 = 122.07 Hz on 13 cm and 9 MHz / 32768 = 274.66 Hz on 6 cm (`tools/c5_pll.py`); the page and
+  `tools/iqs_record.py` compute it. The C5's own spurs at 2320.000 and
   5760.000 MHz are taken off the 500 kS/s input by an adaptive canceller, and with them the comb of weak lines 3906 Hz apart that
   the estimator's restarts made of them (`tools/c5_comb.py`). OK0EA (2320.804) received and decoded indoors on 13 cm, 2026-12-10.
 - **Transmit**: CW beacon, CW text, SSB from the page, as on the C3. Rough tinySA check (±1 dB): AMP 100 ≈ +7 dBm at 2320 and
