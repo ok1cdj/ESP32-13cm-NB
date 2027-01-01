@@ -4,7 +4,7 @@ NB TRX (the Android app in `android/`) and the web page (`web/`, https://ok1cdj.
 app's release tags. The app takes the page from the web, so page changes reach it without a new app; they are listed under the
 version that was current when they came out.
 
-## Unreleased
+## 0.5 – 2027-01-01
 
 ### App
 - **ESP32-C5:** the bridge passes an ESP32-C5 to the page too (`/serial/c5`, bridge version 2), plugged straight into OTG.
